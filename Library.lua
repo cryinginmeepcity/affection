@@ -1,4 +1,4 @@
--- Affection • 3.1
+-- Affection • 3.2
 -- Units are window points. Only Shell carries a UIScale. Read pointer coordinates
 -- in pixels, and divide once at the boundary with window-local geometry.
 
@@ -31,7 +31,7 @@ if type(table.clear) ~= "function" then
 end
 
 local Library = {
-	Version = "3.1.0",
+	Version = "3.2.0",
 	Build = "monochrome",
 	Windows = {},
 	Elements = {},
@@ -181,6 +181,40 @@ local function setFont(instance, weight)
 	end
 end
 
+-- Store the intended role even when a tween is between two colours.
+local paletteBindings = setmetatable({}, { __mode = "k" })
+local paletteIndex = {}
+local channels = {
+	BackgroundColor3 = true,
+	ImageColor3 = true,
+	TextColor3 = true,
+	PlaceholderColor3 = true,
+	ScrollBarImageColor3 = true,
+}
+local function colorID(value)
+	if typeof(value) ~= "Color3" then return nil end
+	return math.floor(value.R * 255 + 0.5) * 65536
+		+ math.floor(value.G * 255 + 0.5) * 256
+		+ math.floor(value.B * 255 + 0.5)
+end
+local function indexColors(colors)
+	paletteIndex = {}
+	for role, value in pairs(colors) do paletteIndex[colorID(value)] = role end
+end
+local function trackColors(node, properties)
+	for field, value in pairs(properties) do
+		if channels[field] then
+			local key = paletteIndex[colorID(value)]
+			local map = paletteBindings[node]
+			if key and not map then
+				map = {}
+				paletteBindings[node] = map
+			end
+			if map then map[field] = key end
+		end
+	end
+end
+
 local function create(className, properties)
 	local instance = Instance.new(className)
 	if instance:IsA("GuiObject") then
@@ -192,6 +226,7 @@ local function create(className, properties)
 			instance[property] = value
 		end
 	end
+	if properties then trackColors(instance, properties) end
 	instance.Parent = properties and properties.Parent
 	return instance
 end
@@ -238,21 +273,32 @@ local function addStroke(instance, color, transparency, thickness)
 	return stroke
 end
 
-local function addShadow(parent, size, transparency, zIndex)
+local schedulePaint
+local function addShadow(parent, inset, transparency, zIndex)
 	local shadow = create("ImageLabel", {
 		Name = "Shadow",
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		BackgroundTransparency = 1,
-		Image = "rbxassetid://1316045217",
-		ImageColor3 = Color3.new(0, 0, 0),
-		ImageTransparency = transparency or 0.55,
-		Position = UDim2.fromScale(0.5, 0.5),
+		ImageTransparency = 1,
+		Position = UDim2.new(0.5, 0, 0.5, math.floor(inset / 5)),
 		ScaleType = Enum.ScaleType.Slice,
-		SliceCenter = Rect.new(10, 10, 118, 118),
-		Size = UDim2.new(1, size or 38, 1, size or 38),
-		ZIndex = zIndex or -1,
+		SliceCenter = Rect.new(66, 66, 78, 78),
+		SliceScale = inset / 36,
+		Size = UDim2.new(1, inset * 2, 1, inset * 2),
+		ZIndex = zIndex or 1,
 		Parent = parent,
 	})
+	shadow:SetAttribute("KeepColors", true)
+	task.defer(function()
+		if not shadow.Parent then return end
+		local provider = Library.IconProvider
+		if not provider or not provider.Paint then return end
+		schedulePaint(shadow, function()
+			if not shadow.Parent then return end
+			local ok, painted = pcall(provider.Paint, shadow, "shadow")
+			if ok and painted and shadow.Parent then shadow.ImageTransparency = transparency end
+		end)
+	end)
 	return shadow
 end
 
@@ -315,6 +361,7 @@ local function tween(instance, info, properties)
 	if not instance then return end
 	local window = ownerOf(instance)
 	if window and window._destroyed then return end
+	trackColors(instance, properties)
 	-- An immediate tween supersedes any previous tween on the same property.
 	local instant = window and not window.MotionEnabled or info.Time == 0
 	local ok, animation = pcall(function()
@@ -383,6 +430,7 @@ local LightPalette = {
 	Negative = grey(86),
 }
 local activeTheme = "Dark"
+indexColors(Palette)
 
 local function resolvePalette(input)
 	local result = clone(Palette)
@@ -444,8 +492,28 @@ local function smoothBox(window, box, masked)
 	box.ClipsDescendants = true
 	box.ClearTextOnFocus = false
 	local size = box.TextSize
+	-- A text box can draw its native insertion point even when the ink is
+	-- transparent. A non-interactive backing covers native selection and caret
+	-- while retaining platform input, paste, selection and mobile focus.
+	local background = box.BackgroundTransparency == 1 and box.Parent or box
+	local backing = create("Frame", {
+		Name = "Editor backing",
+		BackgroundColor3 = background.BackgroundColor3,
+		Active = false,
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.fromScale(0, 0.5),
+		Size = UDim2.new(1, 0, 0, math.min(29, size + 12)),
+		ZIndex = 1,
+		Parent = box,
+	})
+	backing:SetAttribute("KeepColors", true)
+	local tint = background:GetPropertyChangedSignal("BackgroundColor3"):Connect(function()
+		backing.BackgroundColor3 = background.BackgroundColor3
+	end)
+	box.Destroying:Connect(function() tint:Disconnect() end)
 	local layer = create("Frame", {
 		Name = "Type",
+		ZIndex = 2,
 		BackgroundTransparency = 1,
 		Size = UDim2.fromScale(1, 1),
 		ClipsDescendants = true,
@@ -488,6 +556,16 @@ local function smoothBox(window, box, masked)
 	local cells = {}
 	local scroll, cursor, blink, goal = 0, 0, 0, -1
 	local focused, connection = false, nil
+	local hintTarget
+	local function showHint(empty, instant)
+		local target = empty and 0 or 1
+		if target == hintTarget and not instant then return end
+		hintTarget = target
+		-- Let the placeholder fade in when cleared. The first typed glyph
+		-- owns this space immediately, including during fast paste and IME.
+		local timing = (instant or not empty) and Easing.Immediate or Easing.Fast
+		tween(hint, timing, { TextTransparency = target })
+	end
 	local function edge(byte)
 		local x = 0
 		for _, cell in ipairs(cells) do
@@ -512,9 +590,9 @@ local function smoothBox(window, box, masked)
 		holder.Position = UDim2.fromOffset(base - scroll, 0)
 		if x ~= goal then goal, blink = x, 0 end
 		blink = blink + dt
-		local k = window.MotionEnabled and 1 - math.exp(-22 * dt) or 1
+		local k = window.MotionEnabled and 1 - math.exp(-32 * dt) or 1
 		cursor = cursor + (goal - cursor) * k
-		local extension = math.min(9, math.abs(cursor - goal) * 0.35)
+		local extension = math.min(2.4, math.abs(cursor - goal) * 0.12)
 		caret.Size = UDim2.fromOffset(1.6 + extension, size + 4 - extension * 0.28)
 		caret.Position = UDim2.new(0, cursor - (cursor > goal and extension or 0), 0.5, 0)
 		local opacity = focused and (blink < 0.46 and 0 or 0.46 - 0.46 * math.cos((blink - 0.46) * 6)) or 1
@@ -527,6 +605,27 @@ local function smoothBox(window, box, masked)
 			selection.Size = UDim2.fromOffset(math.abs(a - x), size + 6)
 		end
 	end
+	-- Measure outside the scaled window. Re-measuring a label inside UIScale
+	-- would space the letters twice on non-default zoom levels.
+	local function advanceWidth(grapheme, label)
+		if grapheme == " " then return size * 0.28 end
+		if not window._ruler then
+			local probe = textLabel(window.Gui, "", size, Palette.Text)
+			probe.Name = "Measure"
+			probe.Size = UDim2.fromOffset(16384, 64)
+			probe.Visible = false
+			window._ruler = probe
+		end
+		local probe = window._ruler
+		probe.FontFace, probe.TextSize, probe.Text = box.FontFace, size, grapheme
+		local width = probe.TextBounds.X
+		probe.Text = ""
+		if width > 0 then return width end
+		local scale = math.max(window.Scale.Scale, 0.01)
+		width = label.TextBounds.X / scale
+		if width > 0 then return width end
+		return TextService:GetTextSize(grapheme, size, Enum.Font.BuilderSans, Vector2.new(65536, 100)).X
+	end
 	local function refresh(instant)
 		local fresh = {}
 		local value = box.Text
@@ -536,7 +635,7 @@ local function smoothBox(window, box, masked)
 		if not focused then
 			resting.Text = masked and string.rep("•", math.min(count, 192)) or value
 			hint.Text = box.PlaceholderText
-			tween(hint, Easing.Immediate, { TextTransparency = value == "" and 0 or 1 })
+			showHint(value == "", true)
 			for _, cell in ipairs(cells) do cell.label:Destroy() end
 			table.clear(cells)
 			return
@@ -544,7 +643,15 @@ local function smoothBox(window, box, masked)
 		resting.Text = ""
 		-- Large pastes use one label. Cap the number of live GUI instances.
 		if count > 192 then
-			fresh[1] = { start = 1, text = masked and string.rep("•", 192) or value }
+			-- Keep the caret editable in a long paste without allocating one GUI
+			-- object per code point. Never split the middle of a UTF-8 character.
+			local cursorAt = utf8.offset(value, 0, clamp(box.CursorPosition, 1, #value + 1)) or 1
+			local before = utf8.offset(value, -90, cursorAt) or 1
+			local after = utf8.offset(value, 91, cursorAt) or (#value + 1)
+			local part = value:sub(before, after - 1)
+			for i, j in utf8.graphemes(part) do
+				table.insert(fresh, { start = i + before - 1, text = masked and "•" or part:sub(i, j) })
+			end
 		else
 			for i, j in utf8.graphemes(value) do
 				table.insert(fresh, { start = i, text = masked and "•" or value:sub(i, j) })
@@ -561,7 +668,7 @@ local function smoothBox(window, box, masked)
 		for i = head + 1, #cells - tail do
 			local old = cells[i].label
 			if animate then
-				tween(old, Easing.Fast, { TextTransparency = 1, Position = old.Position + UDim2.fromOffset(0, 5) })
+				tween(old, Easing.Fast, { TextTransparency = 1, Position = old.Position + UDim2.fromOffset(0, 3) })
 				task.delay(0.15, function() old:Destroy() end)
 			else
 				old:Destroy()
@@ -580,15 +687,13 @@ local function smoothBox(window, box, masked)
 				glyph.TextTransparency = animate and 1 or 0
 			end
 			cell.label = glyph
-			local width = glyph.TextBounds.X
-			if cell.text == " " then
-				width = size * 0.28
-			elseif width < 1 then
-				width = TextService:GetTextSize(cell.text, size, Enum.Font.BuilderSans, Vector2.new(65536, 100)).X
-			end
+			local width = previous and previous.width or advanceWidth(cell.text, glyph)
+			cell.width = width
 			local position = UDim2.fromOffset(x, 0)
-			if animate then
+			if animate and (not previous or previous.right ~= x + width) then
 				tween(glyph, Easing.Hover, { Position = position, TextTransparency = 0 })
+			elseif animate and previous then
+				-- A prior glyph may still be fading in. Preserve its original clock.
 			else
 				glyph.Position = position
 				glyph.TextTransparency = 0
@@ -598,7 +703,7 @@ local function smoothBox(window, box, masked)
 		end
 		cells = fresh
 		hint.Text = box.PlaceholderText
-		tween(hint, animate and Easing.Fast or Easing.Immediate, { TextTransparency = value == "" and 0 or 1 })
+		showHint(value == "", not animate)
 		step(0)
 	end
 	local function stop()
@@ -606,6 +711,9 @@ local function smoothBox(window, box, masked)
 		connection = nil
 	end
 	box:GetPropertyChangedSignal("Text"):Connect(function() refresh(false) end)
+	box:GetPropertyChangedSignal("CursorPosition"):Connect(function()
+		if focused and #box.Text > 192 and (utf8.len(box.Text) or 0) > 192 then refresh(true) end
+	end)
 	box:GetPropertyChangedSignal("PlaceholderText"):Connect(function() hint.Text = box.PlaceholderText end)
 	layer:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() step(0) end)
 	box.Focused:Connect(function()
@@ -690,7 +798,7 @@ end
 
 -- A showcase can prepare its masks in short batches. Outside startup, new
 -- controls remain independent and never wait on another window's resources.
-local function schedulePaint(node, job)
+schedulePaint = function(node, job)
 	local window = ownerOf(node)
 	if window and window._paintQueue then
 		table.insert(window._paintQueue, job)
@@ -836,15 +944,19 @@ local function actionButton(parent, text, iconName, primary, position, size, cli
 	addCorner(button, 10)
 	local face = frame(button, "Face", xy(0, 0), fillParent)
 	local ink = primary and Palette.Black or Palette.Text
-	local label = caption(face, text, 15, ink, xy(0, 0), fillParent, middle, medium)
+	local label = caption(face, text, 16, ink, xy(0, 0), fillParent, middle, medium)
+	local symbol
 	if iconName then
-		iconAt(face, iconName, 17, rect(1, -21, 0.5, 0), ink)
+		symbol = iconAt(face, iconName, 17, rect(1, -21, 0.5, 0), ink)
 	end
 	button.MouseEnter:Connect(function()
+		if button:GetAttribute("Waiting") then return end
 		tween(button, Easing.Hover, { BackgroundColor3 = primary and Palette.Text or Palette.FieldHover })
 	end)
 	button.MouseLeave:Connect(function()
-		tween(button, Easing.Hover, { BackgroundColor3 = primary and Palette.White or Palette.Field })
+		if not button:GetAttribute("Waiting") then
+			tween(button, Easing.Hover, { BackgroundColor3 = primary and Palette.White or Palette.Field })
+		end
 		tween(face, Easing.Hover, { Position = xy(0, 0) })
 	end)
 	button.MouseButton1Down:Connect(function()
@@ -854,7 +966,7 @@ local function actionButton(parent, text, iconName, primary, position, size, cli
 		tween(face, Easing.Hover, { Position = xy(0, 0) })
 	end)
 	button.Activated:Connect(click)
-	return button, label
+	return button, label, symbol
 end
 
 -- Capture only the initiating touch. Dragging a thumb never steals a second finger.
@@ -937,22 +1049,38 @@ local function lightStudy(parent, kind, radius)
 	return image
 end
 
-local function wordmark(parent, y)
-	local text = caption(parent, "affection", 31, grey(252), rect(0.5, 0, 0, y), xy(198, 50), middle, Enum.FontWeight.SemiBold)
-	text.AnchorPoint = center
+local function wordmark(parent, y, width)
+	width = width or 164
 	local mark = create("ImageLabel", {
 		Name = "Affection",
 		AnchorPoint = center,
 		BackgroundTransparency = 1,
 		Image = "rbxassetid://111980683530475",
 		ScaleType = Enum.ScaleType.Fit,
-		Position = text.Position,
-		Size = xy(164, 59),
+		Position = rect(0.5, 0, 0, y),
+		Size = xy(width, math.floor(width * 59 / 164 + 0.5)),
 		Parent = parent,
 	})
-	local function check() text.Visible = not mark.IsLoaded end
-	mark:GetPropertyChangedSignal("IsLoaded"):Connect(check)
-	check()
+	-- Render a single wordmark, including on clients that never signal IsLoaded.
+	local fallback
+	local function sync()
+		if not mark.Parent then return end
+		if mark.IsLoaded then
+			if fallback then fallback.Visible = false end
+			mark.Visible = true
+		elseif fallback then
+			mark.Visible = false
+			fallback.Visible = true
+		end
+	end
+	mark:GetPropertyChangedSignal("IsLoaded"):Connect(sync)
+	task.delay(2.4, function()
+		if not mark.Parent or mark.IsLoaded then return end
+		fallback = caption(parent, "affection", math.floor(width * 0.193), grey(252),
+			mark.Position, xy(width + 16, 46), middle, Enum.FontWeight.SemiBold)
+		fallback.AnchorPoint = center
+		sync()
+	end)
 	return mark
 end
 
@@ -1450,8 +1578,9 @@ local function buildSlider(section, options, dual)
 		GetSaveValue = value,
 		LoadSaveValue = function(target, nextValue, silent) return target:Set(nextValue, silent) end,
 	})
+	local dragStart, dragLength
 	local function pointer(p)
-		local t = clamp((p.X - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
+		local t = clamp((p.X - (dragStart or track.AbsolutePosition.X)) / math.max(dragLength or track.AbsoluteSize.X, 1), 0, 1)
 		return snap(minimum + t * (maximum - minimum))
 	end
 	local function move(p)
@@ -1468,12 +1597,17 @@ local function buildSlider(section, options, dual)
 	row.MouseEnter:Connect(function() isHover = true expand() end)
 	row.MouseLeave:Connect(function() isHover = false expand() end)
 	dragOn(zone, function(p)
+		-- A zoom slider changes its own screen-space width during a drag.
+		-- Sample in the frame that was visible at pointer down.
+		dragStart, dragLength = track.AbsolutePosition.X, track.AbsoluteSize.X
+		element.Dragging = true
 		local n = pointer(p)
 		dragging = dual and (low == high and "both" or (math.abs(n - low) < math.abs(n - high) and "left" or "right")) or "right"
 		expand()
 		move(p)
 	end, move, function(cancelled)
-		dragging = nil
+		element.Dragging = false
+		dragging, dragStart, dragLength = nil, nil, nil
 		if cancelled then return end
 		expand()
 		safe(options.OnCommit, value(), element)
@@ -1507,7 +1641,17 @@ function Section:CreateNumberPicker(options)
 	local minus = buttonLabel(holder, "−", 18, Palette.Subtext, Enum.FontWeight.Medium, Enum.TextXAlignment.Center)
 	minus.Size = UDim2.fromOffset(32, 30)
 	minus.Position = UDim2.fromOffset(0, 0)
-	local valueLabel = textLabel(holder, "", 12, Palette.Text, Enum.FontWeight.Medium, Enum.TextXAlignment.Center)
+	local valueLabel = create("TextBox", {
+		Name = "Amount",
+		Text = "",
+		TextSize = 14,
+		TextColor3 = Palette.Text,
+		BackgroundTransparency = 1,
+		ClearTextOnFocus = false,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		Parent = holder,
+	})
+	setFont(valueLabel, Enum.FontWeight.Medium)
 	valueLabel.Size = UDim2.fromOffset((options.Width or 112) - 64, 30)
 	valueLabel.Position = UDim2.fromOffset(32, 0)
 	local plus = buttonLabel(holder, "+", 18, Palette.Subtext, Enum.FontWeight.Medium, Enum.TextXAlignment.Center)
@@ -1544,24 +1688,61 @@ function Section:CreateNumberPicker(options)
 			return element:Set(value, silent)
 		end,
 	})
-	minus.MouseButton1Click:Connect(function()
-		element:Set(element.Value - increment)
+	local function stepper(button, direction)
+		local downAt, lastStep, repeated
+		local function step()
+			local candidate = normalizeNumber(element.Value + direction * increment, minimum, maximum, increment)
+			if candidate ~= element.Value then element:Set(candidate) end
+		end
+		local function stop()
+			if lastStep then lastStep:Disconnect() end
+			lastStep = nil
+			tween(button, Easing.Hover, { TextSize = 18, TextColor3 = Palette.Subtext })
+		end
+		button.MouseEnter:Connect(function()
+			tween(button, Easing.Hover, { TextColor3 = Palette.White })
+		end)
+		button.MouseButton1Down:Connect(function()
+			stop()
+			downAt, repeated = os.clock(), false
+			local nextAt = downAt + 0.41
+			tween(button, Easing.Fast, { TextSize = 15, TextColor3 = Palette.White })
+			lastStep = RunService.RenderStepped:Connect(function()
+				local now = os.clock()
+				if not self.Window.Visible or self.Window.ActiveTab ~= self.Tab or self.Window._onboarding then
+					stop()
+				elseif now >= nextAt then
+					repeated = true
+					step()
+					nextAt = now + (now - downAt > 1.3 and 0.055 or 0.112)
+				end
+			end)
+		end)
+		button.MouseButton1Up:Connect(stop)
+		button.MouseLeave:Connect(stop)
+		button.Activated:Connect(function()
+			stop()
+			if not repeated then step() end
+			repeated = false
+		end)
+		button.Destroying:Connect(function()
+			if lastStep then lastStep:Disconnect() end
+		end)
+	end
+	stepper(minus, -1)
+	stepper(plus, 1)
+	valueLabel.Focused:Connect(function()
+		valueLabel.Text = formatNumber(element.Value, options.Decimals or (increment < 1 and 2 or 0))
+		tween(holder, Easing.Hover, { BackgroundColor3 = Palette.FieldHover })
 	end)
-	plus.MouseButton1Click:Connect(function()
-		element:Set(element.Value + increment)
+	valueLabel.FocusLost:Connect(function()
+		local raw = valueLabel.Text:gsub(",", ".")
+		local number = tonumber(raw)
+		local valid = number and number == number and math.abs(number) < math.huge
+		element:Set(valid and number or element.Value, not valid or number == element.Value)
+		tween(holder, Easing.Hover, { BackgroundColor3 = Palette.Field })
 	end)
-	minus.MouseEnter:Connect(function()
-		tween(minus, Easing.Fast, { TextColor3 = Palette.White })
-	end)
-	minus.MouseLeave:Connect(function()
-		tween(minus, Easing.Fast, { TextColor3 = Palette.Subtext })
-	end)
-	plus.MouseEnter:Connect(function()
-		tween(plus, Easing.Fast, { TextColor3 = Palette.White })
-	end)
-	plus.MouseLeave:Connect(function()
-		tween(plus, Easing.Fast, { TextColor3 = Palette.Subtext })
-	end)
+
 	element:Set(element.Value, true)
 	return element
 end
@@ -2020,7 +2201,6 @@ function Section:CreateColorPicker(options)
 			closePopup(self.Window, self.Window._popup)
 		end
 		local popupLayer = self.Window.PopupLayer
-		local origin = popupLayer.AbsolutePosition
 		popup = create("CanvasGroup", {
 			BackgroundColor3 = Palette.SurfaceRaised,
 			GroupTransparency = 1,
@@ -2192,9 +2372,10 @@ function Section:CreatePosition(options)
 		axisLabel.Position = UDim2.fromOffset(-10, 0)
 		addPadding(box, 15, 6, 0, 0)
 		box.TextXAlignment = Enum.TextXAlignment.Right
+		axisLabel.ZIndex = 3
 		box:GetPropertyChangedSignal("Text"):Connect(function()
-			local number = tonumber(box.Text)
-			if number then
+			local number = tonumber((box.Text:gsub(",", ".")))
+			if number and number == number and math.abs(number) <= 100000 then
 				current[axis] = number
 			end
 		end)
@@ -2237,7 +2418,8 @@ function Section:CreatePosition(options)
 	})
 	for _, axis in ipairs({ "X", "Y", "Z" }) do
 		boxes[axis].FocusLost:Connect(function()
-			current[axis] = tonumber(boxes[axis].Text) or current[axis]
+			local n = tonumber((boxes[axis].Text:gsub(",", ".")))
+			if n and n == n and math.abs(n) <= 100000 then current[axis] = n end
 			element:Set(current)
 		end)
 	end
@@ -2422,6 +2604,11 @@ function Section:CreateObjectList(options)
 				tween(cell, instant and Easing.Immediate or Easing.Smooth, { Position = xy(0, y) })
 				y = y + 41
 			end
+		end
+		if options.CountLabel then
+			local count = math.floor(y / 41)
+			local captionText = query == "" and tostring(#items) or tostring(count) .. " / " .. tostring(#items)
+			setTextAnimated(options.CountLabel, captionText)
 		end
 		empty.Visible = y == 0
 		empty.Text = query == "" and "No objects" or "No matches"
@@ -2628,7 +2815,9 @@ local function stageViewport(section, options, overlay)
 		Light = 1,
 	}
 	local model, pivot, size
-	local yaw, pitch = -0.25, 0.065
+	local cameraZoom = 1
+	local pad, desiredPad = 0, 0
+	local yaw, pitch = math.rad(-14), 0.065
 	local desiredYaw, desiredPitch = yaw, pitch
 	local active, moving = true, false
 	local initial, startYaw, startPitch
@@ -2652,7 +2841,7 @@ local function stageViewport(section, options, overlay)
 		end
 		if element then element.Model = model end
 	end
-	local function placeHitbox()
+	local function placeHitbox(timing)
 		local part = model:FindFirstChild(state.Part, true)
 		if not part or not part:IsA("BasePart") then
 			part = model:FindFirstChild("UpperTorso") or model.PrimaryPart
@@ -2660,8 +2849,12 @@ local function stageViewport(section, options, overlay)
 		local pos = state.Offset
 		local d = math.max(0, state.Expansion)
 		local offset = Vector3.new(pos.X or 0, pos.Y or 0, pos.Z or 0)
-		hitbox.CFrame = (part and part.CFrame or pivot) * CFrame.new(offset)
-		hitbox.Size = (part and part.Size or size) + Vector3.new(d, d, d) * 2
+		tween(hitbox, timing, {
+			CFrame = (part and part.CFrame or pivot) * CFrame.new(offset),
+			Size = (part and part.Size or size) + Vector3.new(d, d, d) * 2,
+		})
+		local distance = math.sqrt(offset.X * offset.X + offset.Y * offset.Y + offset.Z * offset.Z)
+		desiredPad = state.Hitbox and math.max(0, distance - 0.25) * 2 or 0
 	end
 	-- Project the actual eight model bounds into the ViewportFrame. No dependence
 	-- on workspace.CurrentCamera, other players or local screen resolution.
@@ -2670,8 +2863,8 @@ local function stageViewport(section, options, overlay)
 		if width < 1 or height < 1 then return end
 		local aspect = width / height
 		local lens = math.tan(math.rad(camera.FieldOfView * 0.5))
-		local extent = math.max(size.Y, size.X / aspect, 0.5)
-		local radius = extent / (1.29 * lens * state.Zoom) + size.Z * 0.5
+		local extent = math.max(size.Y + pad, (size.X + pad) / aspect, 0.5)
+		local radius = extent / (1.29 * lens * cameraZoom) + size.Z * 0.5
 		local rotation = CFrame.Angles(0, yaw, 0) * CFrame.Angles(pitch, 0, 0)
 		local look = pivot.Position
 		local pos = look + rotation:VectorToWorldSpace(Vector3.new(0, 0, -radius))
@@ -2706,7 +2899,7 @@ local function stageViewport(section, options, overlay)
 		end
 		tween(name, timing, { TextColor3 = color, TextTransparency = state.Name and alpha or 1 })
 		tween(distance, timing, { TextTransparency = state.Distance and alpha or 1 })
-		tween(health, timing, { BackgroundTransparency = state.Health and 0.2 or 1 })
+		tween(health, timing, { BackgroundTransparency = state.Health and (alpha + (1 - alpha) * 0.2) or 1 })
 		tween(hp, timing, {
 			Size = rect(1, 0, clamp(state.HealthValue / 100, 0, 1), 0),
 			BackgroundTransparency = state.Health and alpha or 1,
@@ -2719,7 +2912,7 @@ local function stageViewport(section, options, overlay)
 		for part, originalColor in pairs(original) do
 			tween(part, timing, { Color = state.Tint and originalColor:Lerp(state.TintColor or color, 0.38) or originalColor })
 		end
-		placeHitbox()
+		placeHitbox(timing)
 		draw()
 	end
 	loadModel(options.Model)
@@ -2731,11 +2924,15 @@ local function stageViewport(section, options, overlay)
 		local delta = p - initial
 		desiredYaw = startYaw + delta.X * 0.013
 		desiredPitch = clamp(startPitch + delta.Y * 0.007, -0.48, 0.55)
-	end, function() moving = false end)
+	end, function(cancelled)
+		moving = false
+		if not cancelled then safe(options.OnOrbit, desiredYaw, desiredPitch) end
+	end)
 	zone.InputChanged:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseWheel and not UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then
+		if input.UserInputType == Enum.UserInputType.MouseWheel
+			and not UserInputService:IsKeyDown(Enum.KeyCode.LeftControl)
+			and not UserInputService:IsKeyDown(Enum.KeyCode.RightControl) then
 			state.Zoom = clamp(state.Zoom + input.Position.Z * 0.04, 0.7, 1.12)
-			draw()
 			safe(options.OnZoom, state.Zoom)
 		end
 	end)
@@ -2748,9 +2945,11 @@ local function stageViewport(section, options, overlay)
 		if w._destroyed or not w.Visible or w._onboarding or w.DisplayedTab ~= section.Tab then return end
 		if state.AutoRotate and not moving and w.MotionEnabled then desiredYaw = desiredYaw + dt * 0.43 end
 		local dy, dp = desiredYaw - yaw, desiredPitch - pitch
-		if math.abs(dy) + math.abs(dp) < 0.00005 then return end
+		local dz, extra = state.Zoom - cameraZoom, desiredPad - pad
+		if math.abs(dy) + math.abs(dp) + math.abs(dz) + math.abs(extra) < 0.00005 then return end
 		local factor = w.MotionEnabled and 1 - math.exp(-17 * dt) or 1
 		yaw, pitch = yaw + dy * factor, pitch + dp * factor
+		cameraZoom, pad = cameraZoom + dz * factor, pad + extra * factor
 		draw()
 	end)
 	row.Destroying:Connect(dispose)
@@ -2769,14 +2968,29 @@ local function stageViewport(section, options, overlay)
 			if typeof(values) == "Instance" then
 				loadModel(values)
 			elseif type(values) == "table" then
-				for key, v in pairs(values) do state[key] = v end
+				local cameraOnly = true
+				for key, v in pairs(values) do
+					if key == "Zoom" then
+						state.Zoom = clamp(tonumber(v) or 1, 0.2, 2.5)
+					else
+						state[key] = v
+						if key ~= "AutoRotate" then cameraOnly = false end
+					end
+				end
+				if cameraOnly then
+					if not silent then safe(options.Callback, clone(state), target) end
+					return
+				end
 			end
 			paint(false)
 			if not silent then safe(options.Callback, clone(state), target) end
 		end,
 		SetModel = function(_, source) loadModel(source) paint(true) end,
-		SetRotation = function(_, angle) desiredYaw = angle end,
-		Reset = function() desiredYaw, desiredPitch = -0.25, 0.065 end,
+		SetRotation = function(_, angle, elevation)
+			desiredYaw = yaw + ((angle - yaw + math.pi) % (2 * math.pi) - math.pi)
+			if elevation then desiredPitch = clamp(elevation, -0.48, 0.55) end
+		end,
+		Reset = function(target) target:SetRotation(math.rad(-14), 0.065) end,
 		Get = function() return clone(state) end,
 		GetSaveValue = function() return nil end,
 	})
@@ -2980,7 +3194,7 @@ function Page:_arrange()
 	self.Right.Size = rect(0.5, self.Pinned and -64 or -16, 0, math.max(0, r - 16))
 	local extent = math.max(l, self.Pinned and 0 or r)
 	self.Content.Size = rect(self.Pinned and 2 or 1, -96, 0, extent)
-	self.Scroll.CanvasSize = rect(0, 0, 0, extent + 30)
+	self.Scroll.CanvasSize = rect(0, 0, 0, extent + 26)
 end
 
 function Section:_measure()
@@ -3010,7 +3224,7 @@ function Page:CreateSection(options)
 		Description = options.Description,
 		Side = right and "Right" or "Left",
 		Elements = {},
-		Gap = options.Gap or 2,
+		Gap = options.Gap or 3,
 		Inset = options.Inset or 10,
 		Bottom = options.Bottom or 13,
 		HeaderHeight = options.HeaderHeight or (not options.Name and 0 or (options.Description and 80 or 59)),
@@ -3144,18 +3358,21 @@ function Window:_track(connection)
 end
 
 function Window:_listenKey(chip, old, onChange)
+	if self._bindingChip == chip and self._binding then self._binding() return end
 	if self._binding then self._binding() end
 	local listener, destroyed
 	local function stop()
 		if listener then listener:Disconnect() end
 		if destroyed then destroyed:Disconnect() end
 		self._binding = nil
+		self._bindingChip = nil
 		if chip.Parent then
 			chip.Text = keyCaption(old)
 			tween(chip, Easing.Hover, { BackgroundColor3 = Palette.Field, TextColor3 = Palette.Text })
 		end
 	end
 	self._binding = stop
+	self._bindingChip = chip
 	destroyed = chip.Destroying:Connect(stop)
 	chip.Text = "Press a key"
 	tween(chip, Easing.Hover, { BackgroundColor3 = Palette.FieldHover, TextColor3 = Palette.White })
@@ -3183,28 +3400,76 @@ function Window:_screen()
 	return size
 end
 
+function Window:_stopDrag()
+	if self._dragClock then self._dragClock:Disconnect() end
+	self._dragClock = nil
+end
+
+function Window:_dragTo(destination)
+	self._dragTarget = destination
+	if not self.MotionEnabled then
+		self:_stopDrag()
+		self.Shell.Position = destination
+		return
+	end
+	if self._dragClock then return end
+	self._dragClock = RunService.RenderStepped:Connect(function(dt)
+		if self._destroyed or self.Fullscreen or not self.Visible then self:_stopDrag() return end
+		local now, target = self.Shell.Position, self._dragTarget
+		local dx = target.X.Offset - now.X.Offset
+		local dy = target.Y.Offset - now.Y.Offset
+		if math.abs(dx) + math.abs(dy) < 0.65 or not self.MotionEnabled then
+			self.Shell.Position = target
+			self:_stopDrag()
+			return
+		end
+		local response = 1 - math.exp(-26 * dt)
+		self.Shell.Position = rect(0.5, now.X.Offset + dx * response, 0.5, now.Y.Offset + dy * response)
+	end)
+end
+
 function Window:_fit(instant)
+	self:_stopDrag()
 	local size = self:_screen()
 	local width, height = self.Width, self.Height
-	local scale = math.min(1.25 * self.UserScale, (size.X - 30) / width, (size.Y - 30) / height)
+	local scale = math.min(self.UserScale, (size.X - 44) / width, (size.Y - 32) / height)
 	scale = math.max(0.1, scale)
 	if self.Fullscreen then
-		scale = math.max(0.1, math.min(1.25 * self.UserScale, size.X / 810, size.Y / 552))
+		scale = math.max(0.1, math.min(1.35 * self.UserScale, (size.X - 18) / 850, (size.Y - 12) / 566))
 		width, height = size.X / scale, size.Y / scale
 	end
 	local x = math.max(0, (size.X - width * scale) / 2)
 	local y = math.max(0, (size.Y - height * scale) / 2)
 	local pos = self.Fullscreen and UDim2.fromScale(0.5, 0.5)
 		or rect(0.5, clamp(self.DragX, -x, x), 0.5, clamp(self.DragY, -y, y))
+	local scaleOnly = not self.Fullscreen and not self._lastFullscreen
+		and width == self.LayoutWidth and height == self.LayoutHeight and not instant
+	self._lastFullscreen = self.Fullscreen
 	self._openPosition = pos
+	if scaleOnly then
+		self.LayoutScale = scale
+		tween(self.Shell, Easing.Smooth, { Position = pos, Size = xy(width, height) })
+		tween(self.Scale, Easing.Smooth, { Scale = scale })
+		return
+	end
 	self.LayoutWidth, self.LayoutHeight, self.LayoutScale = width, height, scale
 	local ease = instant and Easing.Immediate or Easing.Resize
 	tween(self.Shell, ease, { Size = xy(width, height), Position = pos })
 	tween(self.Corner, ease, { CornerRadius = UDim.new(0, self.Fullscreen and 0 or self.Radius) })
 	tween(self.Scale, ease, { Scale = scale })
 	if #self.Tabs > 0 then self:_dock(instant) end
+	-- Keep the reading measure bounded on ultrawide monitors. Navigation and
+	-- chrome still fill the screen. The content, forms and previews share a grid.
+	local bodyWidth = math.min(width, 1030)
+	local bodyHeight = math.min(height, 844)
+	self.ContentWidth, self.ContentHeight = bodyWidth, bodyHeight
+	tween(self.PageLayer, ease, {
+		Size = xy(bodyWidth, bodyHeight - 110),
+		Position = rect(0.5, 0, 0.5, -bodyHeight * 0.5 + 46),
+	})
+	if self._layoutSetup then self._layoutSetup(width, height, ease) end
 	for _, page in ipairs(self.Tabs) do
-		if page.ResizeStage then page:ResizeStage(height) end
+		if page.ResizeStage then page:ResizeStage(bodyHeight, ease) end
 	end
 end
 
@@ -3324,6 +3589,7 @@ function Window:_dock(instant)
 		end
 		x = x + width + 4
 	end
+	if self._onboarding then return end
 	tween(self.BackIcon, timing, { ImageTransparency = #self._history > 0 and 0 or 0.52 })
 	tween(self.NextIcon, timing, { ImageTransparency = #self._future > 0 and 0 or 0.52 })
 end
@@ -3335,7 +3601,11 @@ function Window:_change(layer, shield, commit, direction, instant)
 	layer:SetAttribute("Turn", turn)
 	local function swap()
 		if not layer.Parent or layer:GetAttribute("Turn") ~= turn then return end
+		-- A deferred frame can reach the swap before TweenService has applied
+		-- the last sample. Commit only behind the fully opaque layer.
+		if not instant and self.MotionEnabled then shield.BackgroundTransparency = 0 end
 		commit()
+		if not shield.Parent or layer:GetAttribute("Turn") ~= turn then return end
 		shield.Active = false
 		shield.Visible = true
 		tween(shield, instant and Easing.Immediate or Easing.Page, { BackgroundTransparency = 1 })
@@ -3349,7 +3619,7 @@ function Window:_change(layer, shield, commit, direction, instant)
 	end
 	if instant or not self.MotionEnabled then swap() return end
 	shield.Visible, shield.Active = true, true
-	local duration = 0.145 * shield.BackgroundTransparency
+	local duration = 0.156 * shield.BackgroundTransparency
 	tween(shield, TweenInfo.new(duration, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), { BackgroundTransparency = 0 })
 	task.delay(duration, swap)
 end
@@ -3370,6 +3640,10 @@ function Window:SelectTab(tab, instant, browsing)
 	self.ActiveTab = tab
 	self:_dock(instant)
 	local direction = previous and (previous.Index < tab.Index and 1 or -1) or 1
+	if self.DisplayedTab and self.DisplayedTab ~= tab and not instant and self.MotionEnabled then
+		local exit = TweenInfo.new(0.165, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
+		tween(self.DisplayedTab.Root, exit, { Position = xy(-direction * 11, 0) })
+	end
 	self:_change(self.PageLayer, self.Curtain, function()
 		for _, other in ipairs(self.Tabs) do other.Root.Visible = other == tab end
 		if not instant and self.MotionEnabled then tab.Root.Position = xy(direction * 13, 0) end
@@ -3379,6 +3653,47 @@ function Window:SelectTab(tab, instant, browsing)
 		if tab ~= previous then safe(self._onPageChanged, tab, previous) end
 	end, direction, instant)
 	return tab
+end
+
+function Page:ScrollTo(y, instant)
+	local viewportHeight = self.Window.ContentHeight - 110
+	local limit = math.max(0, self.Scroll.CanvasSize.Y.Offset - viewportHeight)
+	local goal = clamp(tonumber(y) or 0, 0, limit)
+	self._scrollGoal = goal
+	if instant or not self.Window.MotionEnabled then
+		self.Scroll.CanvasPosition = Vector2.new(0, goal)
+		self._scrollGoal = nil
+		if self._wheelClock then self._wheelClock:Disconnect() self._wheelClock = nil end
+		return
+	end
+	if self._wheelClock then return end
+	local offset = self.Scroll.CanvasPosition.Y
+	local function stop()
+		if self._wheelClock then self._wheelClock:Disconnect() end
+		self._wheelClock, self._scrollGoal = nil, nil
+	end
+	self._wheelClock = RunService.RenderStepped:Connect(function(dt)
+		if self.Window._destroyed or not self.Scroll.Parent or not self.Root.Visible then
+			stop()
+			return
+		end
+		local cap = math.max(0, self.Scroll.CanvasSize.Y.Offset - self.Window.ContentHeight + 110)
+		local dest = math.min(cap, self._scrollGoal)
+		local delta = dest - offset
+		if math.abs(delta) < 0.3 or not self.Window.MotionEnabled then
+			self.Scroll.CanvasPosition = Vector2.new(0, dest)
+			stop()
+		else
+			offset = offset + delta * (1 - math.exp(-20 * dt))
+			self.Scroll.CanvasPosition = Vector2.new(0, offset)
+		end
+	end)
+end
+
+function Page:_wheel(delta)
+	if not self.SmoothWheel or not self.Root.Visible then return end
+	local base = self._scrollGoal or self.Scroll.CanvasPosition.Y
+	self:ScrollTo(base - delta * 76)
 end
 
 function Window:CreateTab(options)
@@ -3397,8 +3712,10 @@ function Window:CreateTab(options)
 	page.DockWidth = options.Width or math.max(96, 50 + #page.Name * 8)
 	page.Root = frame(self.PageLayer, page.Name, xy(0, 0), fillParent)
 	page.Root.Visible = false
+	page.SmoothWheel = options.SmoothWheel ~= false and UserInputService.MouseEnabled and not UserInputService.TouchEnabled
 	page.Scroll = create("ScrollingFrame", {
 		Name = "Content",
+		ScrollingEnabled = not page.SmoothWheel,
 		Active = true,
 		BackgroundTransparency = 1,
 		CanvasSize = xy(0, 0),
@@ -3420,18 +3737,26 @@ function Window:CreateTab(options)
 		-- depend on the input column's scroll offset.
 		page.Scroll.Size = rect(0.5, 0, 1, 0)
 	end
-	local fadeIndex = 0
+	local lastScroll, showing = 0, false
+	local function fadeRail()
+		if not page.Scroll.Parent then return end
+		local pause = 0.48 - (os.clock() - lastScroll)
+		if pause > 0.03 then
+			task.delay(pause, fadeRail)
+			return
+		end
+		showing = false
+		tween(page.Scroll, Easing.Smooth, { ScrollBarImageTransparency = 1 })
+	end
 	page.Scroll:GetPropertyChangedSignal("CanvasPosition"):Connect(function()
-		fadeIndex = fadeIndex + 1
-		local stamp = fadeIndex
 		if self._popup then closePopup(self, self._popup) end
-		tween(page.Scroll, Easing.Fast, { ScrollBarImageTransparency = 0.3 })
-		task.delay(0.6, function()
-			if stamp == fadeIndex and page.Scroll.Parent then
-				tween(page.Scroll, Easing.Smooth, { ScrollBarImageTransparency = 1 })
-			end
-		end)
+		lastScroll = os.clock()
+		if showing then return end
+		showing = true
+		tween(page.Scroll, Easing.Fast, { ScrollBarImageTransparency = 0.4 })
+		task.delay(0.5, fadeRail)
 	end)
+
 	local item = hit(self.DockRail, page.Name, xy(6, 6), xy(42, 36))
 	addCorner(item, 16)
 	item.ClipsDescendants = true
@@ -3458,7 +3783,7 @@ function Window:CreateTab(options)
 	end)
 	item.Activated:Connect(function()
 		tween(item, Easing.Fast, { BackgroundTransparency = 1 })
-		self:SelectTab(page)
+		if self.ActiveTab == page then page:ScrollTo(0) else self:SelectTab(page) end
 	end)
 	table.insert(self.Tabs, page)
 	table.insert(self.DockItems, { Tab = page, Button = item, Icon = page.DockIcon, Label = page.DockLabel })
@@ -3495,6 +3820,7 @@ function Window:CloseMenu()
 end
 
 function Window:Destroy()
+	self:_stopDrag()
 	if self._destroyed then
 		return
 	end
@@ -3554,11 +3880,12 @@ local function createWindowShell(options)
 	backdrop.BackgroundTransparency = 1
 	local shell = frame(gui, "Window", UDim2.fromScale(0.5, 0.5), xy(options.Width or 850, options.Height or 566), nil, nil, 5)
 	shell.AnchorPoint, shell.Active = center, true
-	addShadow(shell, 46, 0.44, 1)
+	local windowShadow = addShadow(shell, 36, 0.18, 1)
 	local inner = frame(shell, "Paper", xy(0, 0), fillParent, Palette.Shell, nil, 2)
 	local corner = addCorner(inner, options.Radius or 16)
 	local header = frame(shell, "Titlebar", xy(0, 0), rect(1, 0, 0, 46), nil, nil, 8)
-	local content = frame(shell, "Pages", xy(0, 46), rect(1, 0, 1, -110), nil, nil, 4)
+	local content = frame(shell, "Pages", rect(0.5, 0, 0, 46), xy(850, 456), nil, nil, 4)
+	content.AnchorPoint = Vector2.new(0.5, 0)
 	content.ClipsDescendants = true
 	-- Leave the full dock footprint free. Two short opacity masks soften
 	-- clipped rows at the edge of the scroll view without tinting the cards.
@@ -3574,7 +3901,7 @@ local function createWindowShell(options)
 	edge("Bottom edge", rect(0, 0, 1, -15), 15, 90)
 	local dock = frame(shell, "Dock", rect(0.5, 0, 1, -16), xy(304, 48), nil, nil, 20)
 	dock.AnchorPoint = Vector2.new(0.5, 1)
-	addShadow(dock, 30, 0.36, 1)
+	addShadow(dock, 16, 0.31, 1)
 	local dockFace = frame(dock, "Glass", xy(0, 0), fillParent, Palette.ShellRaised, 24, 2)
 	dockFace.BackgroundTransparency = 0.025
 	local rail = create("ScrollingFrame", {
@@ -3595,6 +3922,8 @@ local function createWindowShell(options)
 		Backdrop = backdrop,
 		Shell = shell,
 		Inner = inner,
+		Shadow = windowShadow,
+		_onThemeChanged = options.OnThemeChanged,
 		Corner = corner,
 		Header = header,
 		PageLayer = content,
@@ -3625,9 +3954,9 @@ local function createWindowShell(options)
 		DockCompact = options.DockCompact ~= false,
 		MinScale = options.MinScale or 0.72,
 		MaxScale = options.MaxScale or 1.24,
-		UserScale = options.Scale or 1,
+		UserScale = clamp(tonumber(options.Scale) or 1, options.MinScale or 0.72, options.MaxScale or 1.24),
 		ToggleKey = normalizeKeyCode(options.ToggleKey),
-		BackdropTransparency = options.BackdropTransparency or 0.82,
+		BackdropTransparency = options.BackdropTransparency or 0.92,
 		Title = options.Title or options.Name or "Affection",
 		Subtitle = options.Subtitle or "",
 		Theme = activeTheme,
@@ -3649,16 +3978,18 @@ local function buildTitleBar(w, options)
 	local drag = hit(header, "Drag", xy(0, 0), fillParent, 1)
 	local start, origin, last
 	dragOn(drag, function(p)
-		if w.Fullscreen then return false end
 		start, origin = p, w.Shell.Position
 		local now = os.clock()
 		if last and now - last < 0.28 then
 			last = nil
-			w:SetFullscreen(true)
+			w:SetFullscreen(not w.Fullscreen)
 			return false
 		end
 		last = now
+		if w.Fullscreen then return false end
 	end, function(p)
+		if w.Fullscreen then return end
+		last = nil
 		local screen = w:_screen()
 		local size = w.Shell.AbsoluteSize
 		local mx = math.max(0, (screen.X - size.X) / 2)
@@ -3666,7 +3997,7 @@ local function buildTitleBar(w, options)
 		w.DragX = clamp(origin.X.Offset + p.X - start.X, -mx, mx)
 		w.DragY = clamp(origin.Y.Offset + p.Y - start.Y, -my, my)
 		w._openPosition = rect(0.5, w.DragX, 0.5, w.DragY)
-		w.Shell.Position = w._openPosition
+		w:_dragTo(w._openPosition)
 	end)
 	local actions = {
 		{ "Close", "x", Color3.fromRGB(228, 98, 86), function() w:SetVisible(false) end },
@@ -3697,12 +4028,24 @@ local function buildTitleBar(w, options)
 		if w._setupBack then w._setupBack() else w:Back() end
 	end)
 	local nextButton, nextIcon = iconButton(header, "chevron-right", xy(124, 22), 19, function()
-		if not w._onboarding then w:Forward() end
+		if w._setupForward then w._setupForward() else w:Forward() end
 	end)
 	w.BackIcon, w.NextIcon = backIcon, nextIcon
 	w.BackButton, w.NextButton = back, nextButton
 	w.TitleLabel = caption(header, w.Title, 14, Palette.Subtext, rect(1, -168, 0, 2), xy(148, 40), alignRight)
 	w.TitleLabel.Visible = options.ShowTitle == true
+	local themeButton, themeIcon = iconButton(header, "moon", rect(1, -22, 0, 22), 18, function()
+		w:SetTheme(w.Theme == "Light" and "Dark" or "Light")
+	end)
+	themeButton.Name = "Appearance"
+	themeButton.Visible = not options.ShowTitle
+	local function paintThemeIcon()
+		local sun = w.Theme == "Light"
+		tween(themeIcon, Easing.Smooth, { Rotation = sun and 45 or 0 })
+		applyIcon(themeIcon, w.IconProvider, sun and "sun" or "moon")
+	end
+	w._updateThemeIcon = paintThemeIcon
+	if w.Theme == "Light" then paintThemeIcon() end
 	w.SubtitleLabel = caption(header, w.Subtitle, 11, Palette.Muted, rect(1, -168, 0, 25), xy(148, 16), alignRight)
 	w.SubtitleLabel.Visible = false
 	local width = options.SearchWidth or 280
@@ -3738,9 +4081,9 @@ local function buildTitleBar(w, options)
 	addCorner(w.SearchPanel, 14)
 	w.SearchResults = frame(w.SearchPanel, "Results", xy(6, 6), rect(1, -12, 1, -12))
 	local function submit()
-		if w._onboarding then return end
-		if w._searchOpen and w._firstResult and search.Text ~= "" then
-			w:_jump(w._firstResult)
+		if w._loading then return end
+		if w._searchOpen then
+			if w._firstResult then w:_jump(w._currentResult or w._firstResult) else w:CloseSearch() end
 		else
 			w:FocusSearch()
 		end
@@ -3748,7 +4091,7 @@ local function buildTitleBar(w, options)
 	local go, arrow = iconButton(field, "arrow-right", rect(1, -17, 0.5, 0), 16, submit)
 	w.SearchGo = go
 	search.Focused:Connect(function()
-		if w._onboarding then search:ReleaseFocus() return end
+		if w._loading or w._modal then search:ReleaseFocus() return end
 		tween(field, Easing.Smooth, { Size = xy(width + 56, 32), BackgroundColor3 = Palette.Field })
 		tween(glass, Easing.Hover, { ImageColor3 = Palette.White })
 		w:ApplySearch(search.Text)
@@ -3813,7 +4156,7 @@ function Window:_present()
 		if not sheet.Parent then return end
 		local veil = frame(self.Shell, "Reveal", sheet.Position, sheet.Size, Palette.Shell, self.Radius, 177)
 		veil.BackgroundTransparency = 1
-		self:_change(sheet.Parent, veil, function() sheet:Destroy() end, 1, not self.MotionEnabled)
+		self:_change(sheet.Parent, veil, function() self._loading = false sheet:Destroy() end, 1, not self.MotionEnabled)
 		task.delay(0.65, function() veil:Destroy() end)
 	end
 	if self.MotionEnabled then task.delay(Easing.Fast.Time, reveal) else reveal() end
@@ -3822,7 +4165,9 @@ end
 function Library:CreateWindow(options)
 	options = options or {}
 	local w = createWindowShell(options)
-	if options.Loading then w._paintQueue = {} end
+	w.Cover = options.Cover == "Violet" and "Violet" or "Silver"
+	w._onCoverChanged = options.OnCoverChanged
+	if options.Loading then w._paintQueue = {} w._loading = true end
 	buildTitleBar(w, options)
 	w:_fit(true)
 	w:_track(w.Gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
@@ -3833,20 +4178,36 @@ function Library:CreateWindow(options)
 	end
 	w:_track(UserInputService.InputBegan:Connect(function(input, processed)
 		if w.Visible and inputIsPointer(input) then w:_closePopupIfOutside(input.Position) end
+		if w._binding then return end
+		if w._searchOpen and (input.KeyCode == Enum.KeyCode.Up or input.KeyCode == Enum.KeyCode.Down) then
+			w:_moveSearch(input.KeyCode == Enum.KeyCode.Up and -1 or 1)
+			return
+		end
 		if input.KeyCode == Enum.KeyCode.Escape and w.Visible then
 			if w._searchOpen or w._popup or w._modal then w:CloseMenu()
 			elseif w.Fullscreen then w:SetFullscreen(false) end
 			return
 		end
-		if processed or UserInputService:GetFocusedTextBox() or w._binding then return end
+		if w._modal or processed or UserInputService:GetFocusedTextBox() or w._binding then return end
 		if input.KeyCode == w.ToggleKey then
 			w:Toggle()
-		elseif w.Visible and input.KeyCode == Enum.KeyCode.K and control() and not w._onboarding then
+		elseif w.Visible and input.KeyCode == Enum.KeyCode.K and control() and not w._loading then
 			w:FocusSearch()
 		end
 	end))
 	w:_track(UserInputService.InputChanged:Connect(function(input)
-		if not w.Visible or input.UserInputType ~= Enum.UserInputType.MouseWheel or not control() then return end
+		if not w.Visible or w._loading or w._modal or w._searchOpen or w._popup then return end
+		if input.UserInputType ~= Enum.UserInputType.MouseWheel then return end
+		local cursor = UserInputService:GetMouseLocation()
+		if not pointInside(w.Shell, cursor) then return end
+		if not control() then
+			local page = w.DisplayedTab
+			if page and not w._onboarding and page.SmoothWheel and pointInside(page.Scroll, cursor) then
+				page:_wheel(input.Position.Z)
+			end
+			return
+		end
+
 		local scale = w.UserScale + input.Position.Z * 0.03
 		local slider = w.Flags.interface_scale
 		if slider then slider:Set(scale) else w:SetScale(scale) end
@@ -3863,6 +4224,7 @@ function Library:CreateWindow(options)
 	end)
 	table.insert(self.Windows, w)
 	self.ActiveWindow = w
+	if options.Theme and options.Theme ~= w.Theme then w:SetTheme(options.Theme) end
 	w.Backdrop.BackgroundTransparency = w.BackdropTransparency
 	w.Gui.Enabled = w.Visible
 	if w._paintQueue then task.defer(function() w:_present() end) end
@@ -3870,7 +4232,7 @@ function Library:CreateWindow(options)
 end
 
 function Window:OpenSearch()
-	if self._onboarding then return end
+	if self._loading then return end
 	self._searchOpen = true
 	self.SearchPanel.Visible = true
 	tween(self.SearchPanel, Easing.Hover, { GroupTransparency = 0 })
@@ -3881,7 +4243,8 @@ function Window:CloseSearch()
 	self._searchOpen = false
 	self.Search:ReleaseFocus()
 	self.Search.Text = ""
-	self._firstResult = nil
+	self._firstResult, self._currentResult = nil, nil
+	self._searchIndex = 0
 	tween(self.SearchPanel, Easing.Fast, { GroupTransparency = 1 })
 	task.delay(self.MotionEnabled and 0.15 or 0, function()
 		if not self._destroyed and not self._searchOpen then self.SearchPanel.Visible = false end
@@ -3889,7 +4252,7 @@ function Window:CloseSearch()
 end
 
 function Window:FocusSearch()
-	if self._onboarding then return end
+	if self._loading or self._modal then return end
 	if not self.Visible then self:SetVisible(true) end
 	self.Search:CaptureFocus()
 end
@@ -3897,6 +4260,7 @@ end
 function Window:_collectSearchResults(query)
 	query = string.lower(tostring(query or "")):gsub("^%s+", ""):gsub("%s+$", "")
 	local results = {}
+	if self._setupSearch then return self._setupSearch(query) end
 	if query == "" then
 		for _, tab in ipairs(self.Tabs) do
 			results[#results + 1] = { Kind = "Tab", Title = tab.Name, Subtitle = "Open page", Tab = tab, Icon = tab.IconName }
@@ -3941,6 +4305,7 @@ function Window:_collectSearchResults(query)
 end
 
 function Window:_jump(result)
+	if result.Action then self:CloseSearch() result.Action() return end
 	local page = result.Tab
 	self:CloseSearch()
 	self:SelectTab(page)
@@ -3953,7 +4318,7 @@ function Window:_jump(result)
 		if not item.Parent then return end
 		if not (section.Side == "Right" and page.Pinned) then
 			local y = (item.AbsolutePosition.Y - page.Content.AbsolutePosition.Y) / self.Scale.Scale
-			tween(page.Scroll, Easing.Page, { CanvasPosition = Vector2.new(0, math.max(0, y - 64)) })
+			page:ScrollTo(y - 64)
 		end
 		local glow = frame(item, "Found", xy(0, 0), fillParent, Palette.White, 9, 9)
 		glow.BackgroundTransparency = 1
@@ -3965,94 +4330,137 @@ function Window:_jump(result)
 	end)
 end
 
-function Window:ApplySearch(query)
-	if self._onboarding then return end
-	self:OpenSearch()
-	self.SearchResults:ClearAllChildren()
-	local results = self:_collectSearchResults(query)
-	self._firstResult = results[1]
-	local count = math.min(#results, 6)
-	self.SearchPanel.Size = xy(336, math.max(1, count) * 40 + 12)
-	if count == 0 then
-		caption(self.SearchResults, "No matches", 14, Palette.Muted, xy(0, 0), fillParent, middle)
-	end
-	for i = 1, count do
-		local result = results[i]
-		local row = hit(self.SearchResults, "Go", xy(0, (i - 1) * 40), rect(1, 0, 0, 40))
-		addCorner(row, 10)
-		row.BackgroundColor3 = Palette.FieldHover
-		iconAt(row, result.Icon, 17, xy(20, 20), Palette.Subtext)
-		caption(row, result.Title, 14, Palette.Text, xy(40, 0), xy(166, 40))
-		if result.Section then
-			caption(row, result.Tab.Name, 12, Palette.Muted, rect(1, -104, 0, 0), xy(90, 40), alignRight)
-		end
-		row.MouseEnter:Connect(function() tween(row, Easing.Fast, { BackgroundTransparency = 0.35 }) end)
-		row.MouseLeave:Connect(function() tween(row, Easing.Fast, { BackgroundTransparency = 1 }) end)
-		row.Activated:Connect(function() self:_jump(result) end)
+function Window:_moveSearch(delta)
+	local count = math.min(#(self._matches or {}), 6)
+	if count < 1 then return end
+	local previous = self._searchIndex or 0
+	local index = previous + delta
+	if index > count then index = 1 elseif index < 1 then index = count end
+	self._searchIndex = index
+	self._currentResult = self._matches[index]
+	for i, entry in ipairs(self._resultRows) do
+		local alpha = i == index and 0.26 or 1
+		tween(entry.Button, Easing.Fast, { BackgroundTransparency = alpha })
 	end
 end
 
-
-local ToastKinds = {
-	Default = { Color = Palette.White, Icon = "info" },
-	Success = { Color = Palette.White, Icon = "check" },
-	Warning = { Color = Palette.Subtext, Icon = "triangle-alert" },
-	Danger = { Color = Palette.Subtext, Icon = "x" },
-}
-
-function Window:Notify(options)
-	if type(options) == "string" then
-		options = { Title = options }
+function Window:ApplySearch(query)
+	if self._loading then return end
+	local wasOpen = self._searchOpen
+	if not wasOpen then self:OpenSearch() end
+	local results = self:_collectSearchResults(query)
+	local count = math.min(#results, 6)
+	self._matches = results
+	self._firstResult, self._currentResult, self._searchIndex = results[1], nil, 0
+	self._resultRows = self._resultRows or {}
+	local target = xy(336, math.max(1, count) * 40 + 12)
+	tween(self.SearchPanel, wasOpen and Easing.Hover or Easing.Immediate, { Size = target })
+	if not self._emptySearch then
+		self._emptySearch = caption(self.SearchResults, "No matches", 14, Palette.Muted, xy(0, 0), fillParent, middle)
 	end
-	options = options or {}
-	local kind = ToastKinds[options.Type or "Default"] or ToastKinds.Default
-	local toast = create("CanvasGroup", {
-		BackgroundColor3 = Palette.SurfaceRaised,
-		GroupTransparency = 1,
-		Position = UDim2.new(1, 24, 1, -24),
-		Size = UDim2.fromOffset(options.Width or 286, options.Height or 64),
-		ZIndex = 151,
-		Parent = self.ToastLayer,
-	})
-	addCorner(toast, 13)
-	toast.AnchorPoint = Vector2.new(1, 1)
-	local accent = create("Frame", {
-		BackgroundColor3 = kind.Color,
-		BackgroundTransparency = 0.12,
-		Size = UDim2.fromOffset(3, 32),
-		Position = UDim2.fromOffset(12, 16),
-		Parent = toast,
-	})
-	addCorner(accent, 2)
-	local icon = createIcon(toast, options.Icon or kind.Icon, 16, kind.Color)
-	icon.Position = UDim2.fromOffset(26, 13)
-	local title = textLabel(toast, options.Title or "Affection", 12, Palette.Text, Enum.FontWeight.Medium)
-	title.Position = UDim2.fromOffset(50, 9)
-	title.Size = UDim2.new(1, -62, 0, 20)
-	local content = textLabel(toast, options.Content or options.Description or "", 13, Palette.Subtext, Enum.FontWeight.Regular)
-	content.Position = UDim2.fromOffset(50, 30)
-	content.Size = UDim2.new(1, -62, 0, 20)
-	content.TextTruncate = Enum.TextTruncate.AtEnd
-	local current = 0
-	for _, child in ipairs(self.ToastLayer:GetChildren()) do
-		if child:IsA("GuiObject") and child ~= toast then
-			current = current + 1
-		end
-	end
-	local target = UDim2.new(1, -20, 1, -24 - current * 72)
-	toast.Position = UDim2.new(1, 24, 1, -24 - current * 72)
-	tween(toast, chooseMotion(self, false, Easing.Spring), { GroupTransparency = 0, Position = target })
-	local duration = options.Duration or 3.2
-	task.delay(duration, function()
-		if toast and toast.Parent then
-			tween(toast, chooseMotion(self, false, Easing.Smooth), { GroupTransparency = 1, Position = target + UDim2.fromOffset(16, 0) })
-			task.delay(0.35, function()
-				if toast and toast.Parent then
-					toast:Destroy()
-				end
+	self._emptySearch.Visible = count == 0
+	-- Keep the rows alive while typing. The callbacks always resolve against
+	-- the most recent result set, never an old closure from an earlier query.
+	for i = 1, math.max(count, #self._resultRows) do
+		local result = results[i]
+		local view = self._resultRows[i]
+		if not view then
+			local row = hit(self.SearchResults, "Go", xy(0, (i - 1) * 40), rect(1, 0, 0, 40))
+			addCorner(row, 10)
+			row.BackgroundColor3 = Palette.FieldHover
+			view = {
+				Button = row,
+				Icon = iconAt(row, result.Icon, 17, xy(20, 20), Palette.Subtext),
+				Title = caption(row, "", 14, Palette.Text, xy(40, 0), xy(182, 40)),
+				Page = caption(row, "", 12, Palette.Muted, rect(1, -101, 0, 0), xy(87, 40), alignRight),
+			}
+			self._resultRows[i] = view
+			row.MouseEnter:Connect(function() self:_moveSearch(i - (self._searchIndex or 0)) end)
+			row.Activated:Connect(function()
+				local selected = self._matches[i]
+				if selected and self._searchOpen then self:_jump(selected) end
 			end)
 		end
-	end)
+		view.Button.Visible = result ~= nil
+		tween(view.Button, Easing.Fast, { BackgroundTransparency = 1 })
+		if result then
+			if view.Icon:GetAttribute("AffectionIcon") ~= result.Icon then applyIcon(view.Icon, self.IconProvider, result.Icon) end
+			view.Title.Text = result.Title
+			view.Page.Text = result.Section and result.Tab.Name or ""
+		end
+	end
+end
+
+local ToastKinds = {
+	Default = "info",
+	Success = "check",
+	Warning = "triangle-alert",
+	Danger = "x",
+}
+
+function Window:_reflowToasts()
+	local y = 78
+	for i, entry in ipairs(self._toasts) do
+		local item = entry.Root
+		local target = rect(1, -22, 1, -y)
+		if i == 1 and not entry.Shown then
+			item.Position = target + xy(9, 0)
+			entry.Shown = true
+		end
+		tween(item, Easing.Smooth, { Position = target, GroupTransparency = 0 })
+		y = y + item.Size.Y.Offset + 8
+	end
+end
+
+function Window:Notify(options)
+	if type(options) == "string" then options = { Title = options } end
+	options = options or {}
+	if self._destroyed then return end
+	local message = tostring(options.Content or options.Description or "")
+	local full = message ~= ""
+	local h = math.max(full and 60 or 44, options.Height or 0)
+	local width = clamp(options.Width or (full and 248 or 218), 164, 430)
+	local toast = create("CanvasGroup", {
+		Name = "Notification",
+		BackgroundColor3 = Palette.SurfaceRaised,
+		GroupTransparency = 1,
+		Size = xy(width, h),
+		ZIndex = 151,
+		AnchorPoint = Vector2.new(1, 1),
+		Parent = self.ToastLayer,
+	})
+	addCorner(toast, 14)
+	local symbol = options.Icon or ToastKinds[options.Type or "Default"] or "info"
+	iconAt(toast, symbol, 18, rect(0, 23, 0.5, 0), Palette.Text)
+	caption(toast, options.Title or self.Title, 15, Palette.Text,
+		rect(0, 42, 0.5, full and -21 or -12), xy(width - 55, 24), nil, medium)
+	if full then
+		caption(toast, message, 13, Palette.Subtext, rect(0, 42, 0.5, 1), xy(width - 55, 20))
+	end
+	local list = self._toasts or {}
+	self._toasts = list
+	local entry = { Root = toast }
+	local function dismiss(immediate)
+		local index = table.find(list, entry)
+		if not index then return end
+		table.remove(list, index)
+		if toast.Parent then
+			if immediate or not self.MotionEnabled then
+				toast:Destroy()
+			else
+				tween(toast, Easing.Hover, { Position = toast.Position + xy(11, 0), GroupTransparency = 1 })
+				task.delay(0.24, function() if toast.Parent then toast:Destroy() end end)
+			end
+		end
+		if not self._destroyed then self:_reflowToasts() end
+	end
+	entry.Dismiss = dismiss
+	while #list >= 3 do list[#list].Dismiss(true) end
+	table.insert(list, 1, entry)
+	local close = hit(toast, "Dismiss", xy(0, 0), fillParent, 4)
+	close.Activated:Connect(function() dismiss(false) end)
+	self:_reflowToasts()
+	task.delay(options.Duration or 2.8, function() dismiss(false) end)
 	return toast
 end
 
@@ -4119,7 +4527,7 @@ local function modalShell(window, options, height)
 	end
 	local veil = create("Frame", {
 		BackgroundColor3 = Color3.new(0, 0, 0),
-		BackgroundTransparency = 0.28,
+		BackgroundTransparency = 1,
 		Size = UDim2.fromScale(1, 1),
 		ZIndex = 121,
 		Parent = window.ModalLayer,
@@ -4127,7 +4535,7 @@ local function modalShell(window, options, height)
 	local sheet = create("CanvasGroup", {
 		BackgroundColor3 = Palette.SurfaceRaised,
 		GroupTransparency = 1,
-		Position = UDim2.fromScale(0.5, 0.55),
+		Position = UDim2.fromScale(0.5, 0.5),
 		Size = UDim2.fromOffset(options.Width or 360, height or 250),
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		ZIndex = 122,
@@ -4135,6 +4543,8 @@ local function modalShell(window, options, height)
 	})
 	addCorner(sheet, 16)
 	veil.Active = true
+	addCorner(veil, window.Fullscreen and 0 or window.Radius)
+	tween(veil, Easing.Hover, { BackgroundTransparency = 0.34 })
 	sheet.Destroying:Connect(function() if veil.Parent then veil:Destroy() end end)
 	window._modal = sheet
 	local title = textLabel(sheet, options.Title or "", 16, Palette.Text, Enum.FontWeight.Medium)
@@ -4178,9 +4588,12 @@ function Window:Confirm(options)
 	})
 	setFont(confirm, Enum.FontWeight.Medium)
 	addCorner(confirm, 9)
+	local closed = false
 	local function finish(result)
+		if closed or not sheet.Parent then return end
+		closed = true
 		if sheet.Parent then
-			tween(sheet, chooseMotion(self, false, Easing.Fast), { GroupTransparency = 1, Position = UDim2.fromScale(0.5, 0.54) })
+			tween(sheet, chooseMotion(self, false, Easing.Fast), { GroupTransparency = 1, Position = UDim2.fromScale(0.5, 0.5) })
 			tween(veil, chooseMotion(self, false, Easing.Fast), { BackgroundTransparency = 1 })
 			task.delay(0.18, function()
 				if sheet.Parent then
@@ -4248,9 +4661,13 @@ function Window:Prompt(options)
 	})
 	setFont(confirm, Enum.FontWeight.Medium)
 	addCorner(confirm, 9)
+	local closed = false
 	local function finish(value, accepted)
+		if closed or not sheet.Parent then return end
+		closed = true
 		if sheet.Parent then
-			tween(sheet, chooseMotion(self, false, Easing.Fast), { GroupTransparency = 1, Position = UDim2.fromScale(0.5, 0.54) })
+			tween(sheet, chooseMotion(self, false, Easing.Fast), { GroupTransparency = 1, Position = UDim2.fromScale(0.5, 0.5) })
+			tween(veil, Easing.Fast, { BackgroundTransparency = 1 })
 			task.delay(0.18, function()
 				if sheet.Parent then sheet:Destroy() end
 				if veil.Parent then veil:Destroy() end
@@ -4262,6 +4679,7 @@ function Window:Prompt(options)
 	end
 	cancel.MouseButton1Click:Connect(function() finish(nil, false) end)
 	confirm.MouseButton1Click:Connect(function() finish(input.Text, true) end)
+	input.FocusLost:Connect(function(enter) if enter then finish(input.Text, true) end end)
 	return { Input = input, Close = function() finish(nil, false) end, Submit = function() finish(input.Text, true) end }
 end
 
@@ -4285,8 +4703,8 @@ local function themeSamples(parent, y, selected, change)
 		local paper = frame(btn, "Sample", xy(7, 7), rect(1, -14, 0, 55), grey(dark and 8 or 241), 6)
 		paper:SetAttribute("KeepColors", true)
 		local ink = grey(dark and 40 or 205)
-		for j = 1, 3 do
-			frame(paper, "Light", xy(7 + (j - 1) * 5, 5), xy(3, 3), ink, 2)
+		for j, dot in ipairs({ Color3.fromRGB(226, 95, 85), Color3.fromRGB(239, 209, 98), Color3.fromRGB(127, 207, 111) }) do
+			frame(paper, "Light", xy(7 + (j - 1) * 5, 5), xy(3, 3), dot, 2)
 		end
 		frame(paper, "Search", rect(0.5, -17, 0, 5), xy(34, 4), ink, 2)
 		for j = 0, 1 do
@@ -4310,51 +4728,98 @@ local function themeSamples(parent, y, selected, change)
 end
 
 function Window:OpenOnboarding(options)
-	if self._onboarding then return self._onboarding end
+	if self._onboarding and self._onboarding.Parent then return self._onboarding end
 	options = options or self.SetupOptions or {}
 	self.SetupOptions = options
 	self:CloseMenu()
 	self.PageLayer.Visible = false
 	self.Dock.Visible = false
-	self.Search.TextEditable = false
-	local panel = frame(self.Shell, "Setup", xy(7, 46), rect(1, -14, 1, -53), nil, nil, 40)
+	self.Search.TextEditable = true
+	local panel = frame(self.Shell, "Setup", rect(0.5, 0, 0.5, 19.5), xy(836, 513), nil, nil, 40)
+	panel.AnchorPoint = center
 	self._onboarding = panel
-	local left = frame(panel, "Brand", xy(0, 0), rect(0.49, 0, 1, 0), grey(11), 15)
+	local left = frame(panel, "Brand", xy(0, 0), xy(410, 513), grey(9), 15)
 	left:SetAttribute("KeepColors", true)
-	lightStudy(left, "silver", 15)
-	local brand = frame(left, "Steps", rect(0.5, 0, 0.5, 39), xy(260, 302))
+	local cover = lightStudy(left, "silver", 15)
+	if self.Cover == "Violet" then
+		local original = create("ImageLabel", {
+			Name = "Original",
+			BackgroundTransparency = 1,
+			Image = "rbxassetid://128516535074128",
+			Size = rect(1, 29, 1, 41),
+			Position = xy(-14, -24),
+			ZIndex = 0,
+			Parent = left,
+		})
+		local function update()
+			cover.Visible = not original.IsLoaded
+		end
+		original:GetPropertyChangedSignal("IsLoaded"):Connect(update)
+		update()
+	end
+	local brand = frame(left, "Steps", rect(0.5, 0, 0.5, 59), xy(274, 334), nil, nil, 3)
 	brand.AnchorPoint = center
 	wordmark(brand, 33)
-	caption(brand, "Get started", 26, grey(251), xy(0, 68), rect(1, 0, 0, 38), middle, medium)
+	caption(brand, "Get started with us", 26, grey(251), xy(0, 62), rect(1, 0, 0, 37), middle, medium)
+	caption(brand, "Set up Affection in three steps.", 15, grey(173), xy(0, 106), rect(1, 0, 0, 24), middle)
 	local steps = {}
-	local step, busy = 1, false
+	local step, busy, reached = 1, false, 1
 	local show
-	for i, name in ipairs({ "Access key", "Appearance", "Finish" }) do
-		local item = hit(brand, name, xy(18, 131 + (i - 1) * 55), xy(224, 46))
+	local stepNames = { "Redeem your key", "Customize Affection", "Final steps" }
+	for i, name in ipairs(stepNames) do
+		local item = hit(brand, name, xy(25, 167 + (i - 1) * 58), xy(224, 48))
 		item.BackgroundTransparency = 0
 		addCorner(item, 12)
-		local number = frame(item, "Number", xy(17, 14), xy(18, 18), grey(50), 9)
+		local number = frame(item, "Number", xy(17, 15), xy(18, 18), grey(50), 9)
 		local digit = caption(number, tostring(i), 11, grey(187), xy(0, 0), fillParent, middle, medium)
-		local title = caption(item, name, 14, grey(165), xy(51, 0), xy(165, 46), nil, medium)
-		steps[i] = { item, number, digit, title }
+		local tick = iconAt(number, "check", 12, UDim2.fromScale(0.5, 0.5), grey(231))
+		tick.ImageTransparency = 1
+		local title = caption(item, name, 15, grey(165), xy(51, 0), xy(165, 48))
+		steps[i] = { item, number, digit, title, tick }
 		item.Activated:Connect(function()
-			if i < step and not busy then show(i) end
+			if i <= reached and i ~= step and not busy then show(i) end
+		end)
+		item.MouseEnter:Connect(function()
+			if i < step then tween(item, Easing.Hover, { BackgroundColor3 = grey(53) }) end
+		end)
+		item.MouseLeave:Connect(function()
+			if i < step then tween(item, Easing.Hover, { BackgroundColor3 = grey(40) }) end
 		end)
 	end
 	local right = frame(panel, "Form", rect(0.49, 12, 0, 0), rect(0.51, -12, 1, 0))
+	local formCenter = 0
+	self._layoutSetup = function(width, height, timing)
+		local h = math.min(height - 53, 618)
+		local w = math.min(width - 14, 1008, h * 1.74)
+		local artWidth = math.min(w * 0.491, h * 410 / 513)
+		local artHeight = math.min(h, artWidth * 513 / 410)
+		formCenter = (artWidth + 12) * 0.5
+		tween(panel, timing, { Size = xy(w, h) })
+		tween(left, timing, { Size = xy(artWidth, artHeight), Position = xy(0, (h - artHeight) / 2) })
+		tween(right, timing, {
+			Size = xy(w - artWidth - 12, h),
+			Position = rect(0.5, step == 3 and 0 or formCenter, 0.5, 0),
+		})
+	end
+	right.AnchorPoint = center
+	self._layoutSetup(self.LayoutWidth, self.LayoutHeight, Easing.Immediate)
+
 	local pages = {}
 	local function form(index, height, symbol, title)
-		local page = frame(right, title, UDim2.fromScale(0.5, 0.5), xy(294, height))
+		local page = frame(right, title, rect(0.5, 0, 0.5, index == 3 and -7 or -19), xy(index == 1 and 304 or 280, height))
 		page.AnchorPoint = center
 		page.Visible = index == 1
-		iconAt(page, symbol, 37, rect(0.5, 0, 0, 22), Palette.Text)
+		iconAt(page, symbol, 40, rect(0.5, 0, 0, 22), Palette.Text)
 		caption(page, title, 27, Palette.Text, xy(0, 48), rect(1, 0, 0, 40), middle, medium)
 		pages[index] = page
 		return page
 	end
-	local access = form(1, 299, "key-round", "Redeem your key")
-	local message = caption(access, "", 13, Palette.Muted, xy(0, 91), rect(1, 0, 0, 22), middle)
-	local keyHolder = frame(access, "Key", xy(0, 127), rect(1, 0, 0, 43), Palette.SurfaceRaised, 11)
+	local access = form(1, 338, "key-round", "Redeem your key")
+	local message = caption(access, "Enter your access key to continue.", 14, Palette.Muted,
+		xy(0, 89), rect(1, 0, 0, 22), middle)
+	caption(access, "Access key", 14, Palette.Subtext, xy(0, 133), rect(1, 0, 0, 21))
+	local keyHolder = frame(access, "Key", xy(0, 158), rect(1, 0, 0, 39), Palette.SurfaceRaised, 11)
+
 	local key = create("TextBox", {
 		BackgroundTransparency = 1,
 		ClearTextOnFocus = false,
@@ -4379,14 +4844,14 @@ function Window:OpenOnboarding(options)
 	end)
 	eye = toggleIcon
 	local verify = options.ValidateKey
-	local function advance()
+	local function advance(skip)
 		if busy or step ~= 1 then return end
+		key:ReleaseFocus()
+		if not key.Text:find("%S") and (verify or (skip ~= true and not options.GetKey)) then
+			key:CaptureFocus()
+			return
+		end
 		if verify then
-			if not key.Text:find("%S") then
-				setTextAnimated(message, "Enter your access key")
-				key:CaptureFocus()
-				return
-			end
 			busy = true
 			key.TextEditable = false
 			setTextAnimated(message, "Checking key…")
@@ -4399,7 +4864,7 @@ function Window:OpenOnboarding(options)
 				return
 			end
 		end
-		message.Text = ""
+		message.Text = "Enter your access key to continue."
 		show(2)
 	end
 	key.Focused:Connect(function() tween(keyHolder, Easing.Hover, { BackgroundColor3 = Palette.Field }) end)
@@ -4407,23 +4872,43 @@ function Window:OpenOnboarding(options)
 		tween(keyHolder, Easing.Hover, { BackgroundColor3 = Palette.SurfaceRaised })
 		if enter then advance() end
 	end)
-	actionButton(access, verify and "Activate key" or "Continue", "arrow-right", true, xy(0, 183), rect(1, 0, 0, 41), advance)
+	local enter, enterLabel, enterArrow = actionButton(access, verify and "Activate key" or "Continue",
+		"arrow-right", true, xy(0, 211), rect(1, 0, 0, 40), advance)
+	local function updateAction(instant)
+		local pending = (verify ~= nil or not options.GetKey) and not key.Text:find("%S")
+		if pending == enter:GetAttribute("Waiting") then return end
+		enter:SetAttribute("Waiting", pending)
+		local timing = instant and Easing.Immediate or Easing.Hover
+		tween(enter, timing, { BackgroundColor3 = pending and Palette.ShellRaised or Palette.White })
+		tween(enterLabel, timing, { TextColor3 = pending and Palette.Muted or Palette.Black })
+		tween(enterArrow, timing, { ImageColor3 = pending and Palette.Muted or Palette.Black })
+	end
+	updateAction(true)
+	key:GetPropertyChangedSignal("Text"):Connect(function() updateAction(false) end)
 	if options.GetKey then
-		actionButton(access, "Get a key", "external-link", false, xy(0, 234), rect(1, 0, 0, 41), function() safe(options.GetKey) end)
+		actionButton(access, "Get a key", "external-link", false, xy(0, 262), rect(1, 0, 0, 40), function() safe(options.GetKey) end)
 	elseif not verify then
 		local skip = buttonLabel(access, "Skip", 14, Palette.Muted, nil, middle)
-		skip.Size, skip.Position = rect(1, 0, 0, 38), xy(0, 234)
-		skip.Activated:Connect(function() key.Text = "" advance() end)
+		skip.Size, skip.Position = rect(1, 0, 0, 38), xy(0, 259)
+		skip.Activated:Connect(function() key.Text = "" advance(true) end)
 	end
-	local prefs = form(2, 403, "settings", "Make it yours")
-	caption(prefs, "Appearance", 14, Palette.Subtext, xy(0, 108), rect(1, 0, 0, 22))
-	themeSamples(prefs, 138, self.Theme, function(name)
+	if type(options.Help) == "function" then
+		local help = buttonLabel(access, "Need help?", 13, Palette.Muted, nil, middle)
+		help.Position, help.Size = xy(0, 308), rect(1, 0, 0, 28)
+		help.Activated:Connect(function() safe(options.Help) end)
+	end
+	local prefs = form(2, 421, "settings", "Make it yours")
+	caption(prefs, "Customize Affection to suit your preferences.", 13, Palette.Muted,
+		xy(0, 89), rect(1, 0, 0, 21), middle)
+	caption(prefs, "Appearance", 14, Palette.Subtext, xy(0, 126), rect(1, 0, 0, 22))
+	self._themeSamples = themeSamples(prefs, 151, self.Theme, function(name)
 		self:SetTheme(name)
-		if self.Flags.theme then self.Flags.theme:Set(name, true) end
 	end)
-	caption(prefs, "Menu key", 15, Palette.Text, xy(0, 253), xy(163, 32))
+	caption(prefs, "Menu keybind", 15, Palette.Text, xy(0, 258), xy(163, 22), nil, medium)
+	caption(prefs, "Show or hide the menu.", 13, Palette.Muted, xy(0, 278), xy(182, 19))
 	local bind = buttonLabel(prefs, keyCaption(self.ToggleKey), 13, Palette.Text, nil, middle)
-	bind.Size, bind.Position = xy(103, 30), xy(191, 254)
+	bind.Size, bind.Position = xy(86, 30), xy(194, 262)
+
 	bind.BackgroundColor3, bind.BackgroundTransparency = Palette.Field, 0
 	addCorner(bind, 8)
 	bind.Activated:Connect(function()
@@ -4432,25 +4917,62 @@ function Window:OpenOnboarding(options)
 			if self.Flags.menu_key then self.Flags.menu_key:Set(keyName, true) end
 		end)
 	end)
-	caption(prefs, "Interface animations", 15, Palette.Text, xy(0, 298), xy(220, 32))
+	caption(prefs, "Interface animations", 15, Palette.Text, xy(0, 309), xy(220, 22), nil, medium)
+	caption(prefs, "Smooth motion between views.", 13, Palette.Muted, xy(0, 329), xy(226, 19))
 	local paint
-	paint = switch(prefs, rect(1, 0, 0, 314), self.MotionEnabled, function(enabled)
+	paint = switch(prefs, rect(1, 0, 0, 328), self.MotionEnabled, function(enabled)
 		paint(enabled)
 		self:SetMotion(enabled)
 		if self.Flags.interface_motion then self.Flags.interface_motion:Set(enabled, true) end
 	end)
-	actionButton(prefs, "Continue", "arrow-right", true, xy(0, 361), rect(1, 0, 0, 42), function() show(3) end)
+	actionButton(prefs, "Continue", "arrow-right", true, xy(0, 370), rect(1, 0, 0, 40), function() show(3) end)
 	local finish = form(3, 180, "check", "You’re all set.")
 	caption(finish, "Welcome to Affection.", 14, Palette.Muted, xy(0, 92), rect(1, 0, 0, 21), middle)
-	local curtain = frame(right, "Transition", xy(0, 0), fillParent, Palette.Shell, nil, 25)
+	local curtain = frame(panel, "Transition", xy(0, 0), fillParent, Palette.Shell, nil, 25)
 	curtain.BackgroundTransparency, curtain.Visible = 1, false
+	local socials = frame(right, "Links", rect(0.5, 0, 1, -21), xy(0, 32))
+	socials.AnchorPoint = center
+	local linkCount = 0
+	for _, entry in ipairs({
+		{ "Discord", "122829741481584" },
+		{ "YouTube", "85592901124329" },
+		{ "Telegram", "80810391923936" },
+	}) do
+		local callback = options.Links and options.Links[entry[1]]
+		if type(callback) == "function" then
+			local button = hit(socials, entry[1], xy(linkCount * 38, 0), xy(35, 32))
+			local glyph = create("ImageLabel", {
+				Name = entry[1],
+				BackgroundTransparency = 1,
+				Image = "rbxassetid://" .. entry[2],
+				ScaleType = Enum.ScaleType.Fit,
+				ImageColor3 = Palette.Muted,
+				ImageTransparency = 0.4,
+				Size = xy(23, 23),
+				AnchorPoint = center,
+				Position = UDim2.fromScale(0.5, 0.5),
+				Parent = button,
+			})
+			button.MouseEnter:Connect(function()
+				tween(glyph, Easing.Hover, { ImageTransparency = 0, Size = xy(26, 26) })
+			end)
+			button.MouseLeave:Connect(function()
+				tween(glyph, Easing.Hover, { ImageTransparency = 0.4, Size = xy(23, 23) })
+			end)
+			button.Activated:Connect(function() safe(callback) end)
+			linkCount = linkCount + 1
+		end
+	end
+	socials.Size = xy(linkCount * 38, 32)
 	local function done()
 		if step ~= 3 or busy then return end
+		self:CloseMenu()
 		busy = true
 		local submitted = key.Text
 		key.Text = ""
 		self:_change(self.Shell, self.Blind, function()
-			self._setupBack, self._onboarding = nil, nil
+			self._setupBack, self._setupForward, self._setupSearch = nil, nil, nil
+			self._layoutSetup, self._themeSamples, self._onboarding = nil, nil, nil
 			panel:Destroy()
 			self.Search.TextEditable = true
 			self.PageLayer.Visible = true
@@ -4460,32 +4982,100 @@ function Window:OpenOnboarding(options)
 		end, 1, false)
 	end
 	actionButton(finish, "Get started", "arrow-right", true, xy(0, 138), rect(1, 0, 0, 42), done)
+	local function arrows(timing)
+		tween(self.BackIcon, timing, { ImageTransparency = step > 1 and 0 or 0.52 })
+		tween(self.NextIcon, timing, { ImageTransparency = step < reached and 0 or 0.52 })
+	end
+	key:GetPropertyChangedSignal("Text"):Connect(function()
+		if step == 1 then
+			reached = 1
+			arrows(Easing.Fast)
+		end
+	end)
 	show = function(index, instant)
-		if busy then return end
+		if busy or not panel.Parent then return end
+		if self._binding then self._binding() end
+		self:CloseSearch()
 		index = clamp(index, 1, 3)
 		local sign = index > step and 1 or -1
 		step = index
+		reached = math.max(step, reached)
 		local timing = instant and Easing.Immediate or Easing.Smooth
-		tween(self.BackIcon, timing, { ImageTransparency = step > 1 and 0 or 0.52 })
-		tween(self.NextIcon, timing, { ImageTransparency = 0.52 })
+		arrows(timing)
 		for i, entry in ipairs(steps) do
 			local current, complete = i == step, i < step
-			tween(entry[1], timing, { BackgroundColor3 = current and grey(247) or grey(35) })
-			tween(entry[2], timing, { BackgroundColor3 = current and grey(12) or grey(55) })
-			entry[3].Text = complete and "✓" or tostring(i)
-			tween(entry[3], timing, { TextColor3 = current and grey(250) or grey(188) })
-			tween(entry[4], timing, { TextColor3 = current and grey(14) or grey(167) })
+			tween(entry[1], timing, { BackgroundColor3 = current and grey(247) or grey(40) })
+			tween(entry[2], timing, { BackgroundColor3 = current and grey(12) or grey(64) })
+			tween(entry[3], timing, {
+				TextTransparency = complete and 1 or 0,
+				TextColor3 = current and grey(250) or grey(198),
+			})
+			tween(entry[4], timing, { TextColor3 = current and grey(14) or grey(159) })
+			tween(entry[5], timing, { ImageTransparency = complete and 0 or 1 })
+		end
+		-- The cover is stationary between key and preferences. Only the final
+		-- step releases both columns and recentres the form.
+		local wide = index == 3 or not left.Visible
+		curtain.Size = wide and fillParent or right.Size
+		curtain.AnchorPoint = center
+		curtain.Position = wide and UDim2.fromScale(0.5, 0.5) or right.Position
+		if not instant and self.MotionEnabled then
+			for _, oldPage in ipairs(pages) do
+				if oldPage.Visible then
+					tween(oldPage, Easing.Fast, { Position = rect(0.5, -sign * 9, 0.5, oldPage.Position.Y.Offset) })
+				end
+			end
 		end
 		self:_change(right, curtain, function()
 			for i, page in ipairs(pages) do page.Visible = i == index end
+			left.Visible = index ~= 3
+			local target = index == 3 and 0 or formCenter
+			right.Position = rect(0.5, target, 0.5, 0)
 			local page = pages[index]
-			if not instant then page.Position = rect(0.5, sign * 12, 0.5, 0) end
-			tween(page, timing, { Position = UDim2.fromScale(0.5, 0.5) })
+			local y = index == 3 and -7 or -19
+			if not instant and self.MotionEnabled then page.Position = rect(0.5, sign * 11, 0.5, y) end
+			tween(page, timing, { Position = rect(0.5, 0, 0.5, y) })
 		end, sign, instant)
 	end
 	self._setupBack = function()
 		if step > 1 then show(step - 1) end
 	end
+	self._setupForward = function()
+		if step < reached then show(step + 1) end
+	end
+	self._setupSearch = function(query)
+		local results = {}
+		local function entry(title, icon, action)
+			if title:lower():find(query, 1, true) then
+				table.insert(results, { Title = title, Icon = icon, Action = action })
+			end
+		end
+		entry("Access key", "key-round", function()
+			if step ~= 1 then show(1) end
+			task.delay(self.MotionEnabled and 0.19 or 0, function()
+				if key.Parent and step == 1 then key:CaptureFocus() end
+			end)
+		end)
+		entry(self.Theme == "Light" and "Dark mode" or "Light mode", "sun", function()
+			self:SetTheme(self.Theme == "Light" and "Dark" or "Light")
+		end)
+		if reached >= 2 then
+			entry("Appearance", "settings", function() show(2) end)
+			entry("Menu keybind", "keyboard", function()
+				show(2)
+				task.delay(self.MotionEnabled and 0.19 or 0, function()
+					if bind.Parent and step == 2 then
+						self:_listenKey(bind, self.ToggleKey.Name, function(name)
+							self:SetToggleKey(name)
+							if self.Flags.menu_key then self.Flags.menu_key:Set(name, true) end
+						end)
+					end
+				end)
+			end)
+		end
+		return results
+	end
+
 	show(1, true)
 	return panel
 end
@@ -4541,6 +5131,9 @@ end
 
 function Window:_restore(values)
 	if type(values) ~= "table" then return false, "Invalid profile" end
+	-- Accept old profiles with either name for a previously duplicated field.
+	if not values.frame_style and values.style then values.frame_style = values.style end
+	if not values.visual_color and values.guide_color then values.visual_color = values.guide_color end
 	local previous = {}
 	local pending = {}
 	for _, item in ipairs(self.Elements) do
@@ -4549,7 +5142,20 @@ function Window:_restore(values)
 			local original = saveableValue(item)
 			local incoming = values[flag]
 			if type(incoming) ~= type(original) then return false, "Invalid " .. flag end
-			if item.Type == "RangeSlider" then
+			if type(incoming) == "number" and (incoming ~= incoming or math.abs(incoming) == math.huge) then
+				return false, "Invalid " .. flag
+			end
+			if item.Type == "Position" then
+				for _, axis in ipairs({ "X", "Y", "Z" }) do
+					if type(incoming[axis]) ~= "number" or math.abs(incoming[axis]) > 100000 then
+						return false, "Invalid coordinate"
+					end
+				end
+			elseif item.Type == "ToggleNumber" then
+				if type(incoming.Enabled) ~= "boolean" or type(incoming.Number) ~= "number" then
+					return false, "Invalid " .. flag
+				end
+			elseif item.Type == "RangeSlider" then
 				if type(incoming[1]) ~= "number" or type(incoming[2]) ~= "number" then return false, "Invalid range" end
 			elseif item.Type == "Keybind" then
 				local ok, code = pcall(function() return Enum.KeyCode[incoming] end)
@@ -4562,6 +5168,7 @@ function Window:_restore(values)
 			table.insert(pending, item)
 		end
 	end
+	if #pending == 0 then return false, "No matching settings" end
 	for i, item in ipairs(pending) do
 		if not setElementValue(item, clone(values[item.Flag]), true) then
 			for j = 1, i do
@@ -4664,57 +5271,49 @@ end
 function Window:SetTheme(name)
 	local nextTheme = name == "Light" and "Light" or "Dark"
 	if activeTheme == nextTheme then return end
-	activeTheme = nextTheme
 	local previous = Palette
 	Palette = clone(nextTheme == "Light" and LightPalette or DarkPalette)
+	indexColors(Palette)
+	activeTheme = nextTheme
 	for _, window in ipairs(self.Library.Windows) do
 		window.Theme = nextTheme
-		if window.Flags.theme then window.Flags.theme:Set(nextTheme, true) end
 		window:RefreshTheme(previous)
+		if window.Flags.theme then window.Flags.theme:Set(nextTheme, true) end
+		if window._themeSamples then window._themeSamples(nextTheme) end
+		if window._updateThemeIcon then window._updateThemeIcon() end
+		safe(window._onThemeChanged, nextTheme, window)
 	end
 end
 
 function Window:RefreshTheme(previous)
-	previous = previous or {}
-	local waiting = self._recolor or {}
-	local batch = {}
-	self._recolor = batch
-	local function walk(node, visible)
+	local oldKeys = {}
+	for role, value in pairs(previous or {}) do oldKeys[colorID(value)] = role end
+	local function visit(node, visible)
 		if node:GetAttribute("KeepColors") then return end
 		if node:IsA("GuiObject") then
 			visible = visible and node.Visible
+			local bindings = paletteBindings[node]
 			local goals = {}
-			local function swap(field)
-				local current = (waiting[node] and waiting[node][field]) or node[field]
-				for role, old in pairs(previous) do
-					if current == old and Palette[role] and current ~= Palette[role] then
-						goals[field] = Palette[role]
-						break
-					end
-				end
+			local function resolve(field)
+				local role = bindings and bindings[field] or oldKeys[colorID(node[field])]
+				if role and Palette[role] then goals[field] = Palette[role] end
 			end
-			swap("BackgroundColor3")
-			if isText(node) then swap("TextColor3") end
-			if node:IsA("ImageLabel") or node:IsA("ImageButton") then swap("ImageColor3") end
-			if node:IsA("TextBox") then swap("PlaceholderColor3") end
-			if next(goals) then
-				if visible and self.MotionEnabled then
-					batch[node] = goals
-					tween(node, Easing.Hover, goals)
-				else
-					for property, nextColor in pairs(goals) do node[property] = nextColor end
-				end
+			resolve("BackgroundColor3")
+			if isText(node) then resolve("TextColor3") end
+			if node:IsA("ImageLabel") or node:IsA("ImageButton") then resolve("ImageColor3") end
+			if node:IsA("TextBox") then resolve("PlaceholderColor3") end
+			if node:IsA("ScrollingFrame") then resolve("ScrollBarImageColor3") end
+			-- A hover must not cancel an unrelated text colour tween.
+			for field, target in pairs(goals) do
+				tween(node, visible and Easing.Hover or Easing.Immediate, { [field] = target })
 			end
 		end
 		for _, child in ipairs(node:GetChildren()) do
-			if child:IsA("GuiObject") then walk(child, visible) end
+			if child:IsA("GuiObject") then visit(child, visible) end
 		end
 	end
-	walk(self.Gui, self.Visible)
-	task.delay(Easing.Hover.Time + 0.02, function()
-		if self._recolor == batch then self._recolor = nil end
-	end)
-	self:_dock(true)
+	visit(self.Gui, self.Visible)
+	if not self._onboarding then self:_dock(true) end
 end
 
 function Section:CreateNotice(options)
@@ -5058,24 +5657,40 @@ function Library:CreateShowcase(options)
 			report(flag, value)
 		end
 	end
+	local resetStage
 	local function stage(page, overlay)
 		local group = page:CreateSection({ Side = "Right", Inset = 0, Bottom = 0, Gap = 0, Flat = true })
 		local props = {
 			Name = "Preview",
-			Height = w.Height - 154,
+			Height = w.Height - 153,
 			Model = options.Model,
 			PreviewName = options.PreviewName or "Player",
 			OnZoom = function(n)
 				if w.Flags.zoom then w.Flags.zoom:Set(n * 100) end
 			end,
+			OnOrbit = function(yaw, pitch)
+				if not w.Previews then return end
+				local degrees = (math.deg(yaw) + 180) % 360 - 180
+				if w.Flags.angle then w.Flags.angle:Set(degrees, true) end
+				local other = overlay and w.Previews.Avatar or w.Previews.Visuals
+				other:SetRotation(yaw, pitch)
+			end,
 		}
 		local view = overlay and group:CreateESPPreview(props) or group:CreatePreview(props)
 		view.Root:SetAttribute("KeepColors", true)
-		local reset = iconButton(view.Root, "rotate-ccw", rect(1, -28, 1, -28), 18, function() view:Reset() end)
+		local reset = iconButton(view.Root, "rotate-ccw", rect(1, -28, 1, -28), 18, function() if resetStage then resetStage() else view:Reset() end end)
 		reset.ZIndex = 8
-		function page:ResizeStage(height)
-			view.Root.Size = rect(1, 0, 0, height - 154)
-			group:_measure()
+		function page:ResizeStage(height, timing)
+			local goal = rect(1, 0, 0, height - 153)
+			if not timing or timing.Time == 0 then
+				view.Root.Size = goal
+				group:_measure()
+			else
+				tween(view.Root, timing, { Size = goal })
+				tween(group.Body, timing, { Size = goal })
+				tween(group.Root, timing, { Size = goal })
+				tween(page.Right, timing, { Size = rect(0.5, -64, 0, height - 153) })
+			end
 		end
 		return view
 	end
@@ -5135,83 +5750,59 @@ function Library:CreateShowcase(options)
 			change(value)
 		end
 	end
-	local toggles = section(main, "Toggles", "toggle-right")
+	-- A single spread: the left column owns window behaviour and the right
+	-- column edits the pinned model. No second stack of cut-off controls.
+	local toggles = main:CreateSection({
+		Name = "Interface",
+		Icon = "monitor",
+		HeaderHeight = 189,
+		Gap = 6,
+		Bottom = 13,
+	})
+	local artwork = frame(toggles.Header, "Cover", xy(0, 0), rect(1, 0, 0, 130), grey(18), 16)
+	artwork:SetAttribute("KeepColors", true)
+	lightStudy(artwork, "ribbon", 16)
+	wordmark(artwork, 78, 142)
+	toggles.Title.Position = xy(52, 144)
+	toggles.Icon.Position = xy(33, 159)
+	local settingsLink = iconButton(toggles.Header, "settings", rect(1, -33, 0, 159), 17, go(settings))
+	settingsLink.Name = "Open settings"
 	toggle(toggles, "Interface animations", "interface_motion", w.MotionEnabled, function(value)
 		w:SetMotion(value)
-	end, go(settings))
+	end)
 	toggle(toggles, "Full screen", "fullscreen", false, function(value)
 		if w.Fullscreen ~= value then w:SetFullscreen(value) end
 	end)
-	toggle(toggles, "Player names", "visual_names", true, detail("Name"), go(visuals))
-	toggle(toggles, "Auto rotation", "rotation", false, project("AutoRotate"), go(avatar))
-	toggle(toggles, "Health bar", "visual_health", true, detail("Health"), go(visuals))
-
-	local sliders = section(main, "Sliders", "sliders-horizontal", true)
-	slider(sliders, "Background dim", "dim", 0, 80, 18, "%", function(n)
+	toggles:CreateKeybind({
+		Name = "Menu keybind",
+		Flag = "menu_key",
+		CurrentValue = w.ToggleKey.Name,
+		Callback = bind("menu_key", function(key) w:SetToggleKey(key) end),
+	})
+	slider(toggles, "Background dim", "dim", 0, 80, 8, "%", function(n)
 		w:SetBackdropTransparency(1 - n / 100)
 	end)
+	local sliders = main:CreateSection({
+		Name = "Preview",
+		Icon = "scan-eye",
+		Side = "Right",
+		HeaderHeight = 64,
+		Gap = 8,
+		Bottom = 14,
+	})
+	toggle(sliders, "Player names", "visual_names", true, detail("Name"), go(visuals))
+	toggle(sliders, "Auto rotation", "rotation", false, project("AutoRotate"), go(avatar))
+	toggle(sliders, "Health bar", "visual_health", true, detail("Health"), go(visuals))
+
 	slider(sliders, "Preview light", "light", 20, 150, 100, "%", function(n)
 		project("Light")(n / 100)
 	end)
 	slider(sliders, "Label opacity", "opacity", 0, 100, 93, "%", function(n)
 		guides:Set({ Opacity = n / 100 }, true)
 	end)
-	sliders:CreateRangeSlider({
-		Name = "Visible distance",
-		Range = { 0, 120 },
-		CurrentMin = 12,
-		CurrentMax = 84,
-		Flag = "distance_range",
-		Callback = function(low, high)
-			local d = w.Flags.studs and w.Flags.studs:Get() or 24
-			local show = not w.Flags.details or table.find(w.Flags.details:Get(), "Distance") ~= nil
-			guides:Set({
-				Distance = show and d >= low and d <= high,
-				DistanceText = tostring(d) .. " studs",
-			}, true)
-			report("distance_range", { low, high })
-		end,
-	})
-	local actions = section(main, "Buttons", "mouse-pointer-click")
-	actions:CreateButton({ Name = "Open preview", Icon = "arrow-right", Callback = go(visuals) })
-	actions:CreateButton({ Name = "Edit objects", Icon = "box", Callback = go(objects) })
-	actions:CreateButton({ Name = "Save profile", Icon = "save", Callback = function() w:SaveProfile() end })
+	sliders:CreateButton({ Name = "Open preview", Icon = "arrow-right", Callback = go(visuals) })
 
-	local pickers = section(main, "Pickers", "palette", true)
-	pickers:CreateColorPicker({
-		Name = "Accent",
-		Flag = "visual_color",
-		CurrentValue = "#F3F3F3",
-		Callback = bind("visual_color", mirror("guide_color", project("Color"))),
-	})
-	pickers:CreateNumberPicker({
-		Name = "Health",
-		Min = 0,
-		Max = 100,
-		CurrentValue = 80,
-		Flag = "health",
-		Callback = bind("health", mirror("hp", singlePreview("HealthValue"))),
-	})
-	pickers:CreateDropdown({
-		Name = "Frame",
-		Options = { "Corners", "Full" },
-		CurrentValue = "Corners",
-		Flag = "frame_style",
-		Callback = bind("frame_style", mirror("style", singlePreview("Style"))),
-	})
-	local fields = section(main, "Text", "keyboard")
-	fields:CreateInput({
-		Name = "Display name",
-		CurrentValue = options.PreviewName or "Player",
-		Flag = "display_name",
-		Callback = bind("display_name", singlePreview("PreviewName")),
-	})
-	fields:CreateParagraph({
-		Name = "Character label",
-		Content = "Turn on Player names to see it in Visuals.",
-		Height = 75,
-	})
-	local motion = section(avatar, "Camera", "eye")
+	local motion = avatar:CreateSection({ Name = "Camera", Icon = "eye", Gap = 2, Bottom = 11 })
 	slider(motion, "Zoom", "zoom", 70, 112, 100, "%", function(n) project("Zoom")(n / 100) end)
 	motion:CreateSlider({
 		Name = "Rotation",
@@ -5224,14 +5815,15 @@ function Library:CreateShowcase(options)
 			guides:SetRotation(math.rad(n))
 		end),
 	})
-	motion:CreateButton({ Name = "Reset camera", Icon = "rotate-ccw", Callback = function()
+	resetStage = function()
 		w.Flags.angle:Set(-14)
 		w.Flags.zoom:Set(100)
 		w.Flags.rotation:Set(false)
 		figure:Reset()
 		guides:Reset()
-	end })
-	local surface = section(avatar, "Character", "user")
+	end
+	motion:CreateButton({ Name = "Reset camera", Icon = "rotate-ccw", Callback = resetStage })
+	local surface = avatar:CreateSection({ Name = "Character", Icon = "user", Gap = 2, Bottom = 11 })
 	toggle(surface, "Tint", "tint", false, project("Tint"))
 	surface:CreateColorPicker({
 		Name = "Body colour",
@@ -5242,17 +5834,41 @@ function Library:CreateShowcase(options)
 			if not w._restoring then w.Flags.tint:Set(true) end
 		end),
 	})
-	surface:CreateButton({ Name = "Edit overlays", Icon = "arrow-right", Callback = go(visuals) })
-
-	local overlay = section(visuals, "Player", "scan-eye")
+	local overlay = visuals:CreateSection({ Name = "Player", Icon = "scan-eye", Gap = 3, Bottom = 14 })
 	toggle(overlay, "Frame", "visual_box", true, singlePreview("Box"))
-	overlay:CreateSegmented({
-		Name = "Style",
+	overlay:CreateColorPicker({
+		Name = "Accent",
+		Flag = "visual_color",
+		CurrentValue = "#F3F3F3",
+		Callback = bind("visual_color", project("Color")),
+	})
+	overlay:CreateNumberPicker({
+		Name = "Health",
+		Min = 0,
+		Max = 100,
+		CurrentValue = 80,
+		Flag = "health",
+		Callback = bind("health", mirror("hp", singlePreview("HealthValue"))),
+	})
+	overlay:CreateDropdown({
+		Name = "Frame style",
 		Options = { "Corners", "Full" },
 		CurrentValue = "Corners",
-		Flag = "style",
-		Callback = bind("style", function(style) w.Flags.frame_style:Set(style) end),
+		Flag = "frame_style",
+		Callback = bind("frame_style", singlePreview("Style")),
 	})
+	overlay:CreateInput({
+		Name = "Display name",
+		CurrentValue = options.PreviewName or "Player",
+		Flag = "display_name",
+		Callback = bind("display_name", singlePreview("PreviewName")),
+	})
+
+	-- Legacy references resolve to the same editor. One field is serialized,
+	-- so restoring an old profile cannot overwrite a change with a stale twin.
+	w.Flags.style = w.Flags.frame_style
+	w.Flags.guide_color = w.Flags.visual_color
+
 	overlay:CreateNumberPicker({
 		Name = "Distance",
 		Flag = "studs",
@@ -5276,13 +5892,13 @@ function Library:CreateShowcase(options)
 			w.Flags.distance_range:Set(w.Flags.distance_range:Get())
 		end),
 	})
-	overlay:CreateColorPicker({
-		Name = "Colour",
-		Flag = "guide_color",
-		CurrentValue = "#F3F3F3",
-		Callback = bind("guide_color", function(value) w.Flags.visual_color:Set(value) end),
-	})
+	-- The next section starts just below the fold on a standard window.
+
 	local volume = section(visuals, "Hitbox", "box")
+	local more = iconButton(overlay.Header, "chevron-down", rect(1, -33, 0, 31), 18, function()
+		visuals:ScrollTo(volume.Top)
+	end)
+	more.Name = "Show hitbox controls"
 	volume:CreateToggleNumber({
 		Name = "Padding",
 		Enabled = false,
@@ -5307,22 +5923,39 @@ function Library:CreateShowcase(options)
 		Callback = bind("offset", singlePreview("Offset")),
 	})
 	local bars = section(visuals, "Status", "sliders-horizontal")
+	bars:CreateRangeSlider({
+		Name = "Visible distance",
+		Range = { 0, 120 },
+		CurrentMin = 12,
+		CurrentMax = 84,
+		Flag = "distance_range",
+		Callback = function(low, high)
+			local d = w.Flags.studs and w.Flags.studs:Get() or 24
+			local show = not w.Flags.details or table.find(w.Flags.details:Get(), "Distance") ~= nil
+			guides:Set({
+				Distance = show and d >= low and d <= high,
+				DistanceText = tostring(d) .. " studs",
+			}, true)
+			report("distance_range", { low, high })
+		end,
+	})
 	slider(bars, "Health", "hp", 0, 100, 80, "%", function(n) w.Flags.health:Set(n) end)
-	bars:CreateButton({ Name = "Reset view", Icon = "rotate-ccw", Callback = function() guides:Reset() end })
+	bars:CreateButton({ Name = "Reset camera", Icon = "rotate-ccw", Callback = resetStage })
 
 	local listGroup = section(objects, "Object list", "list", true)
+	local tally = caption(listGroup.Header, "", 14, Palette.Muted, rect(1, -92, 0, 17), xy(70, 28), alignRight)
 	local list = listGroup:CreateObjectList({
 		Items = clone(options.Objects or { "Backpack", "Lantern", "Compass", "Key", "Map", "Radio", "Chest", "Notebook" }),
 		Flag = "objects",
-		Height = w.Height - 230,
+		CountLabel = tally,
+		Height = w.Height - 225,
 		Callback = bind("objects"),
 	})
 	function objects:ResizeStage(height)
-		list.Root.Size = rect(1, 0, 0, height - 230)
-		list.List.Size = rect(1, -26, 1, -18)
+		list.Root.Size = rect(1, 0, 0, height - 225)
 		listGroup:_measure()
 	end
-	local edit = section(objects, "Add object", "box")
+	local edit = objects:CreateSection({ Name = "Add object", Icon = "box", Gap = 5 })
 	local function submit(text)
 		local clean = text:match("^%s*(.-)%s*$")
 		if clean == "" then return end
@@ -5342,7 +5975,7 @@ function Library:CreateShowcase(options)
 		OnFocusLost = function(text, enter) if enter then submit(text) end end,
 	})
 	edit:CreateButton({ Name = "Add to list", Primary = true, Icon = "plus", Callback = function() submit(w.ObjectName.Input.Text) end })
-	local manage = section(objects, "List", "layers-2")
+	local manage = objects:CreateSection({ Name = "Organize", Icon = "layers-2", Gap = 9 })
 	local filter = manage:CreateInput({
 		Name = "Filter",
 		Placeholder = "Find an object",
@@ -5375,20 +6008,34 @@ function Library:CreateShowcase(options)
 		CurrentValue = w.UserScale,
 		Flag = "interface_scale",
 		Format = function(n) return tostring(math.floor(n * 100 + 0.5)) .. "%" end,
-		Callback = bind("interface_scale", function(n) w:SetScale(n) end),
+		-- The rail stays still under the pointer. The fill and value update live,
+		-- then the window eases into the chosen size after release.
+		Callback = function(n, editor)
+			if not editor or not editor.Dragging then w:SetScale(n) end
+			report("interface_scale", n)
+		end,
+		OnCommit = function(n) w:SetScale(n) end,
 	})
-	layout:CreateKeybind({
-		Name = "Menu key",
-		Flag = "menu_key",
-		CurrentValue = w.ToggleKey.Name,
-		Callback = bind("menu_key", function(key) w:SetToggleKey(key) end),
+
+
+	layout:CreateSegmented({
+		Name = "Cover",
+		Options = { "Silver", "Violet" },
+		CurrentValue = w.Cover,
+		Flag = "cover",
+		Callback = bind("cover", function(name)
+			w.Cover = name
+			safe(w._onCoverChanged, name)
+		end),
 	})
-	layout:CreateButton({ Name = "Run setup", Icon = "arrow-right", Callback = function() w:OpenOnboarding() end })
-	local shortcuts = section(settings, "Shortcuts", "keyboard")
-	shortcuts:CreateReadout({ Name = "Search", CurrentValue = "Ctrl + K" })
-	shortcuts:CreateReadout({ Name = "Zoom", CurrentValue = "Ctrl + wheel" })
-	shortcuts:CreateReadout({ Name = "Close popup", CurrentValue = "Esc" })
-	local profiles = section(settings, "Profiles", "folder", true)
+	layout:CreateButton({ Name = "Run setup", Icon = "arrow-right", Callback = function()
+		w:_change(w.Shell, w.Blind, function() w:OpenOnboarding() end, -1, false)
+	end })
+	local shortcuts = settings:CreateSection({ Name = "Shortcuts", Icon = "keyboard", HeaderHeight = 53, Gap = 2, Bottom = 8 })
+	shortcuts:CreateReadout({ Name = "Search", CurrentValue = "Ctrl + K", Height = 28 })
+	shortcuts:CreateReadout({ Name = "Window size", CurrentValue = "Ctrl + wheel", Height = 28 })
+
+	local profiles = settings:CreateSection({ Name = "Profiles", Icon = "folder", Side = "Right", Gap = 13, Bottom = 13 })
 	local profile = profiles:CreateInput({ Name = "Name", CurrentValue = options.Profile or "Default" })
 	local function profileName()
 		return configName(profile.Input.Text)
@@ -5399,7 +6046,7 @@ function Library:CreateShowcase(options)
 		self:Notify({ Title = ok and "Saved" or "Couldn’t save", Content = ok and name or tostring(why) })
 		return ok
 	end
-	profiles:CreateButton({ Name = "Save profile", Icon = "save", Callback = function() w:SaveProfile() end })
+	profiles:CreateButton({ Name = "Save profile", Primary = true, Icon = "save", Callback = function() w:SaveProfile() end })
 	profiles:CreateButton({ Name = "Load profile", Icon = "folder-open", Callback = function()
 		local name = profileName()
 		local ok, why = w:LoadConfig(name)
@@ -5409,6 +6056,20 @@ function Library:CreateShowcase(options)
 		local _, copied = w:ExportConfig()
 		w:Notify({ Title = copied and "Settings copied" or "Clipboard unavailable" })
 	end })
+	profiles:CreateButton({ Name = "Import settings", Icon = "external-link", Callback = function()
+		local dialog = w:Prompt({
+			Title = "Import settings",
+			Content = "Paste the settings you copied from Affection.",
+			Placeholder = "Paste here",
+			ConfirmText = "Import",
+			Callback = function(raw, accepted)
+				if not accepted then return end
+				local ok, message = w:ImportConfig(raw)
+				w:Notify({ Title = ok and "Settings imported" or "Couldn’t import", Content = message })
+			end,
+		})
+		dialog.Input:CaptureFocus()
+	end })
 	profiles:CreateButton({ Name = "Reset defaults", Icon = "rotate-ccw", Callback = function()
 		w:Confirm({ Title = "Reset settings?", Content = "Your saved files will stay as they are.", ConfirmText = "Reset",
 			Callback = function(confirmed) if confirmed then w:ResetConfig() end end })
@@ -5416,6 +6077,8 @@ function Library:CreateShowcase(options)
 	w.SetupOptions = {
 		ValidateKey = options.ValidateKey,
 		GetKey = options.GetKey,
+		Links = options.Links,
+		Help = options.Help,
 		Callback = options.OnboardingCallback,
 	}
 	w:SelectTab(main, true, true)
