@@ -1,19 +1,31 @@
+
 -- Lucide for Luau / Roblox. Original renderer; icon artwork from Lucide (ISC/MIT).
 -- https://lucide.dev/license  |  https://github.com/lucide-icons/lucide
-local Library = { Version = "2.0.0" }
-local DEFAULT = { Color = "#ffffff", StrokeWidth = 3, Size = 256,
+local Library = { Version = "1.2.0" }
+local DEFAULT = { Color = "#ffffff", StrokeWidth = 1.85, Size = 64,
     NonScalingStroke = false, Supersampling = 3, DiskCache = true }
+if type(table.clone) ~= "function" then
+    function table.clone(source)
+        local result = {}
+        for key, value in pairs(source or {}) do result[key] = value end
+        return result
+    end
+end
 Library.Settings = table.clone(DEFAULT)
 local env = (getgenv and getgenv()) or _G
 local function api(name)
-    if env and env[name] ~= nil then return env[name] end
-    if _G and _G[name] ~= nil then return _G[name] end
-    if getfenv then local ok, scope = pcall(getfenv); if ok and scope then return scope[name] end end
+    local value = env and env[name]
+    if value ~= nil then return value end
+    local ok, result = pcall(function()
+        return getfenv and getfenv()[name]
+    end)
+    return ok and result or nil
 end
 local read, write, exists, mkdir, isdir = api("readfile"), api("writefile"), api("isfile"), api("makefolder"), api("isfolder")
+local listfiles, delfile = api("listfiles"), api("delfile")
 local asset = api("getcustomasset") or api("getsynasset")
-local dir = "AffectionIconCache"
-local sources, geometry, memory, assets, aliases, custom = {}, {}, {}, {}, {home="house", close="x", menu="menu", ["settings-2"]="settings-2", ["sliders-horizontal"]="sliders-horizontal", ["layout-grid"]="layout-grid", ["arrow-up-right"]="arrow-up-right", ["user-round"]="user-round", ["scan-line"]="scan-line", ["panel-bottom"]="panel-bottom", ["chevron-left"]="chevron-left", ["chevron-right"]="chevron-right", ["circle-help"]="circle-help", ["palette"]="palette", ["list"]="list", ["move-3d"]="move-3d", ["box"]="box", ["target"]="target"}, {}
+local dir = "LucideCache_v1"
+local sources, geometry, memory, assets, aliases, custom = {}, {}, {}, {}, {house="home", close="x", menu="menu"}, {}
 local pending, fifo = {}, {}
 local maxMemory = 48
 local function diskReady()
@@ -54,9 +66,6 @@ local function options(overrides, base)
     return o
 end
 function Library.Configure(o) Library.Settings=options(o); return Library end
-function Library.Common(name, properties, overrides)
-    return Library.Create(name, properties or {}, overrides or { Color = "#e8e8e8", Size = 128, StrokeWidth = 2.5 })
-end
 function Library.Reset() Library.Settings=table.clone(DEFAULT); return Library end
 local function hash(s)
     local h=5381
@@ -66,7 +75,7 @@ end
 local function fetch(name, useDisk)
     if custom[name] then return custom[name] end
     if sources[name] then return sources[name] end
-    local path=dir.."/"..name..".svg"
+    local path=dir.."/lucide_src_"..name..".svg"
     local svg=useDisk and diskRead(path)
     if type(svg)~="string" or not svg:find("<svg",1,true) then
         local urls={"https://raw.githubusercontent.com/lucide-icons/lucide/main/icons/"..name..".svg", "https://cdn.jsdelivr.net/npm/lucide-static@latest/icons/"..name..".svg", "https://api.iconify.design/lucide/"..name..".svg"}
@@ -235,11 +244,102 @@ local function encode(rgba,size)
     z[#z+1]=be(b*65536+a)
     return signature..chunk("IHDR",be(size)..be(size)..string.char(8,6,0,0,0))..chunk("IDAT",table.concat(z))..chunk("IEND","")
 end
+-- A single tone-mapped light study shared by the welcome page and the model
+-- stage. The broad lobe, the haze and the soft inner edge are independent.
+local studies = {}
+local function rasterStudy(kind)
+	if studies[kind] then return studies[kind] end
+	local size = kind == "silver" and 352 or 208
+	local rgba = buffer.create(size * size * 4)
+	local exp, sqrt, sin, pi = math.exp, math.sqrt, math.sin, math.pi
+	local function gaussian(d, width)
+		return exp(-(d * d) / (width * width))
+	end
+	local state = 17
+	for j = 0, size - 1 do
+		local v = j / (size - 1)
+		for i = 0, size - 1 do
+			local u = i / (size - 1)
+			local x = u - 0.5
+			local level
+			if kind == "silver" then
+				local wave = 0.073 * x - 0.18 * x * x + 0.032 * sin(5.2 * u - 0.4)
+				local y = v - 0.118 - wave
+				local width = 0.021 + 0.12 * (u - 0.24)^2 + 0.04 * (1 - u)^3
+				local glint = gaussian(y, width) * (0.32 + 0.74 * gaussian(x + 0.19, 0.27))
+				local halo = gaussian(y + 0.025, 0.14 + 0.05 * u)
+				local lower = gaussian(y - 0.035, 0.075) * gaussian(x - 0.30, 0.21)
+				local film = gaussian(y - 0.12, 0.21) * (0.12 + 0.17 * u)
+				local silver = 0.88 * glint + 0.56 * halo + 0.42 * lower + film
+				local toe = 1 / (1 + exp((v - 0.228) * 22))
+				level = 10 + 3 * (1 - v) + 243 * (1 - exp(-1.75 * silver)) * (0.08 + 0.92 * toe)
+				level = level + 19 * gaussian(x + 0.34, 0.3) * gaussian(v - 0.21, 0.16)
+			else
+				local light = gaussian(x + 0.045, 0.33) * gaussian(v - 0.37, 0.36)
+				local pool = gaussian(x, 0.275) * gaussian(v - 0.815, 0.052)
+				local shadow = gaussian(x, 0.19) * gaussian(v - 0.804, 0.024)
+				level = 17 + 27 * light + 23 * pool - 23 * shadow
+			end
+			state = (state * 48271) % 2147483647
+			local grain = (state / 2147483647 - 0.5) * math.min(9, 0.9 + level * 0.075)
+			local l = math.clamp(math.floor(level + grain + 0.5), 0, 255)
+			buffer.writeu32(rgba, (j * size + i) * 4, 4278190080 + l * 65793)
+		end
+		if j % 32 == 31 then task.wait() end
+	end
+	studies[kind] = { size, rgba }
+	return studies[kind]
+end
+
+local paintings = {}
+function Library.Paint(target, kind)
+	assert(kind == "silver" or kind == "stage", "Unknown light study")
+	local path = dir .. "/affection_" .. kind .. "_4.png"
+	if asset and diskReady() then
+		local ok, uri = pcall(function()
+			if not assets[path] then
+				local png = diskRead(path)
+				if not png or png:sub(1, 8) ~= signature then
+					local study = rasterStudy(kind)
+					write(path, encode(study[2], study[1]))
+				end
+				assets[path] = asset(path)
+			end
+			return assets[path]
+		end)
+		if ok and type(uri) == "string" and uri ~= "" then
+			target.Image = uri
+			return true
+		end
+	end
+	local study = rasterStudy(kind)
+	local entry = paintings[kind]
+	if not entry then
+		local dimensions = Vector2.new(study[1], study[1])
+		local bitmap = game:GetService("AssetService"):CreateEditableImage({ Size = dimensions })
+		assert(bitmap, "EditableImage unavailable")
+		bitmap:WritePixelsBuffer(Vector2.zero, dimensions, study[2])
+		entry = { bitmap = bitmap, uses = 0 }
+		paintings[kind] = entry
+	end
+	if not target.Parent then return false end
+	target.ImageContent = Content.fromObject(entry.bitmap)
+	entry.uses = entry.uses + 1
+	target.Destroying:Connect(function()
+		entry.uses = entry.uses - 1
+		if entry.uses == 0 then
+			entry.bitmap:Destroy()
+			paintings[kind] = nil
+		end
+	end)
+	return true
+end
+
 local function keyFor(name,svg,o)
     return name.."_"..hash(svg).."_"..o.Color:sub(2).."_"..string.format("%.17g",o.StrokeWidth):gsub("%.","p").."_"..o.Size.."_"..(o.NonScalingStroke and "1" or "0").."_"..o.Supersampling
 end
 local function getPNG(name,overrides)
-    name=nameOf(name); local o=options(overrides); local svg=fetch(name,o.DiskCache); local key=keyFor(name,svg,o); local path=dir.."/"..key..".png"
+    name=nameOf(name); local o=options(overrides); local svg=fetch(name,o.DiskCache); local key=keyFor(name,svg,o); local path=dir.."/lucide_icon_"..key..".png"
     if memory[key] then return memory[key],key,path,o end
     if pending[key] then while pending[key] do task.wait() end; if memory[key] then return memory[key],key,path,o end end
     pending[key]=true
@@ -275,7 +375,9 @@ function Library.Apply(target,name,o)
     local image=game:GetService("AssetService"):CreateEditableImage({Size=Vector2.new(opt.Size,opt.Size)})
     assert(image,"Lucide: EditableImage unavailable or memory budget exceeded")
     image:WritePixelsBuffer(Vector2.zero,Vector2.new(opt.Size,opt.Size),rgba)
-    target.ImageContent=Content.fromObject(image); target.ImageColor3=Color3.new(1,1,1); target.ImageRectOffset=Vector2.zero; target.ImageRectSize=Vector2.zero
+    local okContent, content = pcall(function() return Content end)
+    assert(okContent and content and type(content.fromObject) == "function", "Lucide: Content.fromObject is unavailable")
+    target.ImageContent=content.fromObject(image); target.ImageColor3=Color3.new(1,1,1); target.ImageRectOffset=Vector2.zero; target.ImageRectSize=Vector2.zero
     return target,image -- caller owns the EditableImage; destroy it when no longer used
 end
 function Library.Create(name,properties,o)
@@ -315,5 +417,196 @@ function Library.Register(name,svg)
     segments(svg,4); custom[name]=svg; return Library
 end
 function Library.ClearMemory() memory={}; fifo={}; geometry={}; assets={}; sources={} end
-function Library.Capabilities() return {CustomAsset=asset~=nil, Filesystem=diskReady(), Drawing=api("Drawing")~=nil, Buffer=buffer~=nil} end
+function Library.Capabilities()
+    local editable = false
+    local http = api("request") ~= nil or api("http_request") ~= nil
+    pcall(function()
+        local service = game:GetService("AssetService")
+        editable = service and service.CreateEditableImage ~= nil
+        http = http or type(game.HttpGet) == "function"
+    end)
+    return {
+        CustomAsset = asset ~= nil,
+        Filesystem = diskReady(),
+        Drawing = api("Drawing") ~= nil,
+        Buffer = buffer ~= nil,
+        EditableImage = editable,
+        Http = http,
+    }
+end
+
+-- A small local set keeps the first render useful when an executor blocks HTTP.
+-- The geometry is still Lucide-compatible and can be replaced with Register.
+local Builtin = {
+    ["scan"] = '<svg viewBox="0 0 24 24"><path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2"/></svg>',
+    ["bookmark"] = '<svg viewBox="0 0 24 24"><path d="m19 21-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16Z"/></svg>',
+    ["keyboard"] = '<svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M8 15h8"/></svg>',
+    ["sun"] = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5 19 19M5 19l1.5-1.5M17.5 6.5 19 5"/></svg>',
+    ["list"] = '<svg viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>',
+    ["move-3d"] = '<svg viewBox="0 0 24 24"><path d="M5 3v16h16M2 6l3-3 3 3M18 16l3 3-3 3M5 19 18 6M13 6h5v5"/></svg>',
+    ["palette"] = '<svg viewBox="0 0 24 24"><circle cx="13.5" cy="6.5" r=".5"/><circle cx="17.5" cy="10.5" r=".5"/><circle cx="8.5" cy="7.5" r=".5"/><circle cx="6.5" cy="12.5" r=".5"/><path d="M12 22a10 10 0 1 1 10-10 4 4 0 0 1-4 4h-2a2 2 0 0 0-2 2c0 1 2 4-2 4Z"/></svg>',
+    ["monitor"] = '<svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>',
+    ["mouse-pointer-click"] = '<svg viewBox="0 0 24 24"><path d="M5 3l1.5 3M3 10h3M10 3v3M4 16l2-2M14 6l2-2M9 9l5 13 2-6 6-2z"/></svg>',
+    ["eye"] = '<svg viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>',
+    ["folder"] = '<svg viewBox="0 0 24 24"><path d="M20 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4l3 3h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2Z"/></svg>',
+    ["toggle-right"] = '<svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="6"/><circle cx="16" cy="12" r="2"/></svg>',
+    ["sliders-vertical"] = '<svg viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3"/><circle cx="4" cy="12" r="2"/><circle cx="12" cy="10" r="2"/><circle cx="20" cy="14" r="2"/></svg>',
+    ["external-link"] = '<svg viewBox="0 0 24 24"><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>',
+    ["circle-check"] = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>',
+    ["maximize-2"] = '<svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>',
+    ["chevron-left"] = '<svg viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg>',
+    ["user"] = '<svg viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>',
+    ["check"] = '<svg viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>',
+    ["x"] = '<svg viewBox="0 0 24 24"><path d="m18 6-12 12M6 6l12 12"/></svg>',
+    ["plus"] = '<svg viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></svg>',
+    ["minus"] = '<svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg>',
+    ["search"] = '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>',
+    ["home"] = '<svg viewBox="0 0 24 24"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/><path d="M9 21v-6h6v6"/></svg>',
+    ["settings"] = '<svg viewBox="0 0 24 24"><path d="M9.67 4.36a2.43 2.43 0 0 1 4.66 0 2.43 2.43 0 0 0 2.97 1.72 2.43 2.43 0 0 1 2.33 4.03 2.43 2.43 0 0 0 0 3.78 2.43 2.43 0 0 1-2.33 4.03 2.43 2.43 0 0 0-2.97 1.72 2.43 2.43 0 0 1-4.66 0 2.43 2.43 0 0 0-2.97-1.72 2.43 2.43 0 0 1-2.33-4.03 2.43 2.43 0 0 0 0-3.78A2.43 2.43 0 0 1 6.7 6.08a2.43 2.43 0 0 0 2.97-1.72Z"/><circle cx="12" cy="12" r="3.2"/></svg>',
+    ["users"] = '<svg viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
+    ["box"] = '<svg viewBox="0 0 24 24"><path d="M20 16.9a2 2 0 0 1-1 1.73l-6 3.46a2 2 0 0 1-2 0l-6-3.46a2 2 0 0 1-1-1.73V7.1a2 2 0 0 1 1-1.73l6-3.46a2 2 0 0 1 2 0l6 3.46a2 2 0 0 1 1 1.73zM4.3 6.1 12 10.6l7.7-4.5M12 10.6V22"/></svg>',
+    ["menu"] = '<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>',
+    ["chevron-down"] = '<svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>',
+    ["chevron-right"] = '<svg viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>',
+    ["arrow-right"] = '<svg viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg>',
+    ["save"] = '<svg viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"/><path d="M17 21v-8H7v8M7 3v5h8"/></svg>',
+    ["folder-open"] = '<svg viewBox="0 0 24 24"><path d="m3 7 5 0 2 2h11v10H3z"/><path d="M3 9h18"/></svg>',
+    ["trash-2"] = '<svg viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 15H6L5 6M10 11v6M14 11v6"/></svg>',
+    ["copy"] = '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+    ["eye-off"] = '<svg viewBox="0 0 24 24"><path d="m3 3 18 18"/><path d="M10.6 10.6a2 2 0 0 0 2.8 2.8"/><path d="M9.9 4.2A10.8 10.8 0 0 1 12 4c6.1 0 9.5 8 9.5 8a17.8 17.8 0 0 1-3.1 4.3M6.2 6.2C3.9 7.8 2.5 12 2.5 12s3.4 8 9.5 8a9.8 9.8 0 0 0 2.5-.3"/></svg>',
+    ["layers-2"] = '<svg viewBox="0 0 24 24"><path d="m12 2 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5M3 17l9 5 9-5"/></svg>',
+    ["layout-grid"] = '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>',
+    ["triangle-alert"] = '<svg viewBox="0 0 24 24"><path d="m10.3 3.2-8.5 15A1.7 1.7 0 0 0 3.3 21h17.4a1.7 1.7 0 0 0 1.5-2.8l-8.5-15a1.7 1.7 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></svg>',
+    ["info"] = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>',
+    ["sparkles"] = '<svg viewBox="0 0 24 24"><path d="m12 3-1.4 5.6L5 10l5.6 1.4L12 17l1.4-5.6L19 10l-5.6-1.4zM5 17l-.6 2.4L2 20l2.4.6L5 23l.6-2.4L8 20l-2.4-.6z"/></svg>',
+    ["scan-eye"] = '<svg viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M2 12s3.5-5 10-5 10 5 10 5-3.5 5-10 5S2 12 2 12Z"/><circle cx="12" cy="12" r="2"/></svg>',
+    ["mouse-pointer-2"] = '<svg viewBox="0 0 24 24"><path d="m4 4 7.1 16.9 2.2-7.1 7.1-2.2Z"/><path d="m15 15 5 5"/></svg>',
+    ["rotate-ccw"] = '<svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>',
+    ["refresh-cw"] = '<svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-15-6.7L3 8"/><path d="M3 3v5h5M3 12a9 9 0 0 0 15 6.7l3-2.7"/><path d="M21 21v-5h-5"/></svg>',
+    ["key-round"] = '<svg viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6M15 5l4 4M18 2l4 4"/></svg>',
+    ["sliders-horizontal"] = '<svg viewBox="0 0 24 24"><path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3"/><circle cx="12" cy="4" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="14" cy="20" r="2"/></svg>',
+    ["wand-sparkles"] = '<svg viewBox="0 0 24 24"><path d="m15 4 5 5M13 6l5 5M3 21l8-8"/><path d="m18 14 .7 2.3L21 17l-2.3.7L18 20l-.7-2.3L15 17l2.3-.7zM6 3l.7 2.3L9 6l-2.3.7L6 9l-.7-2.3L3 6l2.3-.7z"/></svg>',
+}
+
+local function ensureBuiltin(name)
+    name = nameOf(name)
+    if custom[name] then return custom[name] end
+    if not sources[name] and Builtin[name] then
+        sources[name] = Builtin[name]
+    end
+    return sources[name]
+end
+
+local oldFetch = fetch
+fetch = function(name, useDisk)
+    local normalized = nameOf(name)
+    local localSvg = ensureBuiltin(normalized)
+    if localSvg then
+        return localSvg
+    end
+    local ok, result = pcall(oldFetch, normalized, useDisk)
+    if ok and type(result) == "string" then
+        return result
+    end
+    error("Lucide icon unavailable: " .. tostring(name), 2)
+end
+
+for alias, target in pairs({
+    home = "home", close = "x", menu = "menu", gear = "settings", cog = "settings",
+    users = "users", player = "user", visual = "scan-eye", visuals = "scan-eye",
+    config = "settings", folder = "folder", remove = "trash-2", refresh = "refresh-cw",
+}) do
+    pcall(function() Library.Alias(alias, target) end)
+end
+
+function Library.FallbackGlyph(name)
+    local glyphs = {
+        ["home"] = "⌂", ["settings"] = "⚙", ["search"] = "⌕", ["users"] = "●",
+        ["box"] = "□", ["check"] = "✓", ["x"] = "×", ["plus"] = "+",
+        ["minus"] = "−", ["info"] = "i", ["sparkles"] = "✦", ["key-round"] = "⌕",
+    }
+    return glyphs[nameOf(name)] or "•"
+end
+
+function Library.Get(name, overrides)
+    local ok, result = pcall(function()
+        return Library.Icon(name, overrides)
+    end)
+    if ok then
+        return result
+    end
+    return nil, result
+end
+
+function Library.TryApply(target, name, overrides)
+    local ok, result = pcall(function()
+        return Library.Apply(target, name, overrides)
+    end)
+    return ok, result
+end
+
+function Library.RegisterMany(map)
+    for name, svg in pairs(map or {}) do
+        local ok = pcall(function() Library.Register(name, svg) end)
+        if not ok then
+            warn("Lucide registration failed for " .. tostring(name))
+        end
+    end
+    return Library
+end
+
+function Library.SetDirectory(path)
+    if type(path) == "string" and #path > 0 then
+        dir = path:gsub("[/\\]+$", "")
+    end
+    return Library
+end
+
+function Library.GetDirectory()
+    return dir
+end
+
+function Library.ClearDisk()
+    if not diskReady() or not listfiles or not delfile then
+        return false
+    end
+    local ok, files = pcall(listfiles, dir)
+    if not ok or type(files) ~= "table" then
+        return false
+    end
+    local cleared = true
+    for _, path in ipairs(files) do
+        local base = path:match("[^/\\]+$") or ""
+        local owned = base:match("^lucide_icon_[%w_%-]+%.png$")
+            or base:match("^lucide_src_[%w%-]+%.svg$")
+            or base == "affection_silver_4.png" or base == "affection_stage_4.png"
+        local removed = not owned or pcall(delfile, dir .. "/" .. base)
+        if not removed then
+            cleared = false
+        end
+    end
+    Library.ClearMemory()
+    return cleared
+end
+
+function Library.Names()
+    local names = {}
+    for key in pairs(Builtin) do table.insert(names, key) end
+    for key in pairs(custom) do if not Builtin[key] then table.insert(names, key) end end
+    table.sort(names)
+    return names
+end
+
+function Library.PreloadCommon(overrides)
+    local names = { "home", "settings", "search", "users", "box", "check", "x", "plus", "minus", "chevron-down", "arrow-right", "save", "folder-open", "sparkles", "scan-eye" }
+    return Library.Preload(names, overrides, "Asset")
+end
+
+function Library.IconData(name, overrides)
+    local ok, data = pcall(function()
+        return Library.GetPNG(name, overrides)
+    end)
+    return ok and data or nil
+end
+
 return Library
