@@ -1,7 +1,7 @@
 
 -- Lucide for Luau / Roblox. Original renderer; icon artwork from Lucide (ISC/MIT).
 -- https://lucide.dev/license  |  https://github.com/lucide-icons/lucide
-local Library = { Version = "1.2.0" }
+local Library = { Version = "1.3.0" }
 local DEFAULT = { Color = "#ffffff", StrokeWidth = 1.85, Size = 64,
     NonScalingStroke = false, Supersampling = 3, DiskCache = true }
 if type(table.clone) ~= "function" then
@@ -244,48 +244,79 @@ local function encode(rgba,size)
     z[#z+1]=be(b*65536+a)
     return signature..chunk("IHDR",be(size)..be(size)..string.char(8,6,0,0,0))..chunk("IDAT",table.concat(z))..chunk("IEND","")
 end
--- A single tone-mapped light study shared by the welcome page and the model
--- stage. The broad lobe, the haze and the soft inner edge are independent.
+-- Cached artwork. Four separate uses share the PNG and EditableImage paths.
+-- Shadow is a nine-slice alpha mask with transparent outer pixels. The three
+-- other images are independent tonal studies at their final display aspect.
 local studies = {}
+local dimensions = { shadow = 144, silver = 448, ribbon = 368, stage = 256 }
 local function rasterStudy(kind)
 	if studies[kind] then return studies[kind] end
-	local size = kind == "silver" and 352 or 208
+	local size = dimensions[kind]
 	local rgba = buffer.create(size * size * 4)
-	local exp, sqrt, sin, pi = math.exp, math.sqrt, math.sin, math.pi
-	local function gaussian(d, width)
-		return exp(-(d * d) / (width * width))
+	local exp, sqrt, sin = math.exp, math.sqrt, math.sin
+	local max, min, abs = math.max, math.min, math.abs
+	local function bell(v, spread)
+		return exp(-(v * v) / (spread * spread))
 	end
-	local state = 17
+	local state = 701
+	local function dither(level, strength)
+		state = (state * 48271) % 2147483647
+		local grain = (state / 2147483647 - 0.5) * strength
+		return math.clamp(math.floor(level + grain + 0.5), 0, 255)
+	end
+	-- A signed distance field around a rounded box. Coordinates are deliberately
+	-- evaluated at pixel centres so the two ends of each stretch region match.
+	local function shadow(i, j)
+		local dx = abs(i - 71.5) - 19
+		local dy = abs(j - 71.5) - 19
+		local d = sqrt(max(dx, 0)^2 + max(dy, 0)^2) + min(max(dx, dy), 0) - 17
+		local broad = 140 / (1 + exp((d + 0.7) / 6.7))
+		local contact = 87 / (1 + exp((d + 1.5) / 1.65))
+		return math.floor((broad + contact) * math.clamp((35 - d) / 7, 0, 1) + 0.5) * 16777216
+	end
+	-- Diffuse skylight fading behind the logotype. Offset the brightest points
+	-- from the centre so the mark always sits on a quiet part of the image.
+	local function silver(x, y)
+		local dome = y + 0.086 - 0.30 * x^2 + 0.018 * sin(x * 5.6)
+		local cloud = 142 * bell(dome, 0.252)
+		local rim = 65 * bell(dome - 0.027, 0.093)
+		local a = 38 * bell(x + 0.36, 0.30) * bell(y - 0.024, 0.217)
+		local b = 22 * bell(x - 0.31, 0.20) * bell(y - 0.08, 0.14)
+		local mist = 16 * bell(y - 0.18, 0.26)
+		local level = 9 + cloud + rim + a + b + mist
+		local l = dither(level, min(6.7, level * 0.06))
+		return 4278190080 + l * 65793
+	end
+	-- A more directional, low horizon for the panoramic crop in Library.
+	local function ribbon(x, y)
+		local rise = 0.12 + 0.89 * (x - 0.08)^2 + 0.084 * sin(x * 6.5 + 0.29)
+		local t = y - rise
+		local band = 63 * bell(t, 0.19)
+		local haze = 54 * bell(t - 0.025, 0.28)
+		local edge = 127 * bell(t, 0.032 + (x + 0.28)^2 * 0.112) * bell(x + 0.28, 0.24)
+		local light = (band + haze + edge) * (1 - 0.72 * bell(x + 0.019, 0.22))
+		local l = dither(18 + light, min(6, light * 0.22))
+		return 4278190080 + l * 65793
+	end
+	local function stage(x, y)
+		local light = bell(x + 0.068, 0.356) * bell(y - 0.26, 0.355)
+		local pool = bell(x, 0.278) * bell(y - 0.812, 0.052)
+		local floor = bell(x, 0.17) * bell(y - 0.806, 0.018)
+		local l = dither(17 + 27 * light + 28 * pool - 33 * floor, 2.45)
+		return 4278190080 + l * 65793
+	end
+	local shade = kind == "stage" and stage or (kind == "ribbon" and ribbon or silver)
+	local last = os.clock()
 	for j = 0, size - 1 do
-		local v = j / (size - 1)
+		local y = j / (size - 1)
 		for i = 0, size - 1 do
-			local u = i / (size - 1)
-			local x = u - 0.5
-			local level
-			if kind == "silver" then
-				local wave = 0.073 * x - 0.18 * x * x + 0.032 * sin(5.2 * u - 0.4)
-				local y = v - 0.118 - wave
-				local width = 0.021 + 0.12 * (u - 0.24)^2 + 0.04 * (1 - u)^3
-				local glint = gaussian(y, width) * (0.32 + 0.74 * gaussian(x + 0.19, 0.27))
-				local halo = gaussian(y + 0.025, 0.14 + 0.05 * u)
-				local lower = gaussian(y - 0.035, 0.075) * gaussian(x - 0.30, 0.21)
-				local film = gaussian(y - 0.12, 0.21) * (0.12 + 0.17 * u)
-				local silver = 0.88 * glint + 0.56 * halo + 0.42 * lower + film
-				local toe = 1 / (1 + exp((v - 0.228) * 22))
-				level = 10 + 3 * (1 - v) + 243 * (1 - exp(-1.75 * silver)) * (0.08 + 0.92 * toe)
-				level = level + 19 * gaussian(x + 0.34, 0.3) * gaussian(v - 0.21, 0.16)
-			else
-				local light = gaussian(x + 0.045, 0.33) * gaussian(v - 0.37, 0.36)
-				local pool = gaussian(x, 0.275) * gaussian(v - 0.815, 0.052)
-				local shadow = gaussian(x, 0.19) * gaussian(v - 0.804, 0.024)
-				level = 17 + 27 * light + 23 * pool - 23 * shadow
-			end
-			state = (state * 48271) % 2147483647
-			local grain = (state / 2147483647 - 0.5) * math.min(9, 0.9 + level * 0.075)
-			local l = math.clamp(math.floor(level + grain + 0.5), 0, 255)
-			buffer.writeu32(rgba, (j * size + i) * 4, 4278190080 + l * 65793)
+			local pixel = kind == "shadow" and shadow(i, j) or shade(i / (size - 1) - 0.5, y)
+			buffer.writeu32(rgba, (j * size + i) * 4, pixel)
 		end
-		if j % 32 == 31 then task.wait() end
+		if j % 8 == 7 and os.clock() - last > 0.005 then
+			task.wait()
+			last = os.clock()
+		end
 	end
 	studies[kind] = { size, rgba }
 	return studies[kind]
@@ -293,8 +324,8 @@ end
 
 local paintings = {}
 function Library.Paint(target, kind)
-	assert(kind == "silver" or kind == "stage", "Unknown light study")
-	local path = dir .. "/affection_" .. kind .. "_4.png"
+	assert(dimensions[kind], "Unknown artwork")
+	local path = dir .. "/affection_" .. kind .. "_5.png"
 	if asset and diskReady() then
 		local ok, uri = pcall(function()
 			if not assets[path] then
@@ -438,6 +469,7 @@ end
 -- A small local set keeps the first render useful when an executor blocks HTTP.
 -- The geometry is still Lucide-compatible and can be replaced with Register.
 local Builtin = {
+    ["moon"] = '<svg viewBox="0 0 24 24"><path d="M20.985 12.486C20.718 17.461 16.461 21.267 11.486 20.999C6.512 20.731 2.696 16.475 2.964 11.5C3.211 6.926 6.853 3.282 11.428 3.03C10.159 5.749 10.722 8.976 12.835 11.09C14.95 13.202 18.18 13.76 20.985 12.486Z"/></svg>',
     ["scan"] = '<svg viewBox="0 0 24 24"><path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2"/></svg>',
     ["bookmark"] = '<svg viewBox="0 0 24 24"><path d="m19 21-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16Z"/></svg>',
     ["keyboard"] = '<svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M8 15h8"/></svg>',
@@ -580,6 +612,8 @@ function Library.ClearDisk()
         local owned = base:match("^lucide_icon_[%w_%-]+%.png$")
             or base:match("^lucide_src_[%w%-]+%.svg$")
             or base == "affection_silver_4.png" or base == "affection_stage_4.png"
+            or base == "affection_silver_5.png" or base == "affection_stage_5.png"
+            or base == "affection_ribbon_5.png" or base == "affection_shadow_5.png"
         local removed = not owned or pcall(delfile, dir .. "/" .. base)
         if not removed then
             cleared = false
